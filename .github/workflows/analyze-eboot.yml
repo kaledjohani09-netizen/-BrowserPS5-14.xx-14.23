@@ -1,3 +1,4 @@
+
 name: Analyze eboot.bin (RC17)
 
 on:
@@ -56,11 +57,19 @@ jobs:
           PY
 
           llvm-readelf -h -l analysis/eboot.elf > analysis/elf-headers.txt 2>&1 || true
+
           llvm-objdump -d --start-address=0x31600 --stop-address=0x31e00 analysis/eboot.elf \
             > analysis/start-browser-disasm.txt 2>&1 || true
 
           cat analysis/report.txt
           head -n 40 analysis/elf-headers.txt
+
+      - name: Disassemble start_browser send loop
+        run: |
+          llvm-objdump -d --start-address=0x32618 --stop-address=0x32750 analysis/eboot.elf \
+            > analysis/start-browser-send-disasm.txt 2>&1 || true
+
+          cat analysis/start-browser-send-disasm.txt
 
       - name: Upload analysis report
         uses: actions/upload-artifact@v4
@@ -71,3 +80,4 @@ jobs:
             analysis/eboot.sha256.txt
             analysis/elf-headers.txt
             analysis/start-browser-disasm.txt
+            analysis/start-browser-send-disasm.txt
