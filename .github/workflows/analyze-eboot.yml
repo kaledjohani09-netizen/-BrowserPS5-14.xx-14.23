@@ -27,10 +27,10 @@ jobs:
           cp analysis/tmp/stage/data/homebrew/PPSA97024/eboot.bin analysis/eboot.bin.orig
           sha256sum analysis/eboot.bin.orig > analysis/eboot.sha256.txt
 
-      - name: Dump SELF/ELF headers and search start_browser() references
+      - name: Extract embedded ELF and disassemble start_browser() region
         run: |
           python3 - <<'PY' > analysis/report.txt
-          import struct, hashlib
+          import hashlib
           from pathlib import Path
 
           data = Path("analysis/eboot.bin.orig").read_bytes()
@@ -39,6 +39,8 @@ jobs:
           print(f"SELF magic: {data[:4].hex()}")
           elf_off = data.find(b"\x7fELF")
           print(f"Embedded ELF offset: {hex(elf_off)}")
+
+          Path("analysis/eboot.elf").write_bytes(data[elf_off:])
 
           targets = [
               b"FAIL elfldr does not answer",
@@ -52,7 +54,13 @@ jobs:
               idx = data.find(t)
               print(f"{t.decode()!r}: file_off={hex(idx) if idx >= 0 else None}")
           PY
+
+          llvm-readelf -h -l analysis/eboot.elf > analysis/elf-headers.txt 2>&1 || true
+          llvm-objdump -d --start-address=0x31600 --stop-address=0x31e00 analysis/eboot.elf \
+            > analysis/start-browser-disasm.txt 2>&1 || true
+
           cat analysis/report.txt
+          head -n 40 analysis/elf-headers.txt
 
       - name: Upload analysis report
         uses: actions/upload-artifact@v4
@@ -61,3 +69,5 @@ jobs:
           path: |
             analysis/report.txt
             analysis/eboot.sha256.txt
+            analysis/elf-headers.txt
+            analysis/start-browser-disasm.txt
