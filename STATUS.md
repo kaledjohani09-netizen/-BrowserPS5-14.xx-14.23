@@ -16,7 +16,24 @@ ps5-react لا يصلح كإطار لمحرك ويب (لا يوجد فيه WebKi
 | سكربت تشغيل فوري بدون تعديل الـeboot | ✅ جاهز (PowerShell + sh) | `tools/start-via-fileuri.ps1` / `.sh` |
 | خط بناء كامل (`tools/build-all.sh`) | ✅ جاهز | ينزّل rc17، يستخرج 338 ملفًا، يبني exFAT + `user-homebrew.zip` |
 | GitHub Actions | ✅ جاهز | `.github/workflows/build-exfat.yml` (`workflow_dispatch`، مثل Overdrive) |
-| اختبار على جهاز فعلي 14.23 | ⏳ بانتظار تجربة المستخدم | الخطوات في README قسم «طريقة الاستخدام» |
+| اختبار على جهاز فعلي 14.23 | 🔄 جارٍ — وصلنا لانهيار ثانٍ وتم تجاوزه | انظر قسم «انهيار SIGSEGV» أدناه |
+
+## انهيار SIGSEGV وملف `no-sysime` (مُتحقق على الجهاز 2026-12-26)
+
+بعد حل مشكلة نقل 9021 ظهر انهيار ثانٍ على الجهاز الفعلي:
+
+```
+Debug: (signal: 11 (SIGSEGV
+thread name: eboot.bin
+reason: page fault (user write data, page not present
+fault address: 0x000000087b1782c0   RIP: 0x0000000832ce0d40
+```
+
+التحليل: الموضع `+0xd40` من مكتبة لوحة مفاتيح النظام `libSceCommonDialog` — الانهيار يحدث مباشرة بعد ربط المكتبة، لأن ربطها مبني على 13.60. في كود العنوان (`title.cpp`، دالة فتح العنوان، `TITLE_SYSIME`) يوجد مفتاح رسمي من المؤلف: إذا وُجد ملف فارغ باسم `no-sysime` في مجلد العنوان (`/app0/no-sysime`)، يتم تخطي تحميل لوحة مفاتيح النظام نهائيًا (`ime_load()` لا تُستدعى)، والمتصفح يستخدم لوحة مفاتيحه الداخلية.
+
+**الحل مُضمّن في البناء**: `tools/build-all.sh` ينشئ الملف تلقائيًا داخل مجلد العنوان قبل بناء الصورة (`touch "$title_dir/no-sysime"`)، فكل بناء قادم من GitHub Actions يحتويه بدون أي خطوة يدوية على الجهاز. وُضع الملف يدويًا أول مرة على الجهاز وتجاوَز الانهيار فعلًا.
+
+**ما تبقّى بعد هذا الحل**: التطبيق يعرض صورة التحميل المتحركة ثم يخرج. هذه هي المشكلة الثانية — قيد التشخيص (أول خطوة: قراءة `browser-title.txt` و`browser-run.txt` بعد التجربة لمعرفة أين توقف هذه المرة).
 
 ## لماذا فشل البناء الأول للصورة وكيف حُل
 
@@ -34,6 +51,7 @@ mtools لا يدعم exFAT أصلًا («non DOS media»)، وmount/FUSE غير 
 ShadowMount+ ← BrowserPS5.exfat  (جذر الصورة = محتويات PPSA97024)
                    ├─ eboot.bin            (العنوان؛ الرسمي أو المُصلح بالباتش)
                    ├─ browser.elf          (UIProcess، بلا تعديل)
+                   ├─ no-sysime            (فارغ؛ يعطّل لوحة مفاتيح النظام على 14.23)
                    ├─ sce_sys/ … fonts/ … audio/ …
                    └─ web-env.txt
 /user/homebrew/…   (مرة واحدة عبر FTP: lib/، browserps5-rn/، etc/ssl، fonts، adblock، pdfjs)

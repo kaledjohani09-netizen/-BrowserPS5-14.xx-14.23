@@ -55,6 +55,16 @@ user_dir="$stage/user/homebrew"
 [ -f "$title_dir/browser.elf" ] || die "browser.elf missing in $title_dir"
 [ -d "$user_dir" ] || die "shared runtime missing: $user_dir"
 
+# 14.23 fix (verified on console 2026-12-26): the system keyboard library
+# (libSceCommonDialog, bound by the title via ime_load()) crashes the title
+# with SIGSEGV on 14.23 right after binding. The title checks for an empty
+# marker file "no-sysime" in /app0 and, when present, skips loading the
+# system keyboard entirely (title.cpp: if (access("/app0/no-sysime", F_OK))).
+# Ship it inside every build so no manual step is needed on the console.
+touch "$title_dir/no-sysime"
+[ -f "$title_dir/no-sysime" ] || die "no-sysime marker missing in $title_dir"
+echo "build-all: no-sysime marker included (system keyboard disabled on 14.23)"
+
 echo "build-all: title folder -> $out/BrowserPS5.exfat"
 python3 "$here/tools/exfat_image.py" "$title_dir" "$out/BrowserPS5.exfat" BROWSERPS5 65536
 if command -v fsck.exfat >/dev/null; then
