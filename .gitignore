@@ -1,0 +1,5 @@
+# Build outputs (rebuild with tools/build-all.sh or GitHub Actions)
+dist/
+stage/
+__pycache__/
+*.pyc

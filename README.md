@@ -8,6 +8,81 @@
 
 بهذه الطريقة يمكن إنتاج `BrowserPS5.exfat`، لكن الصورة وحدها لا تكفي: BrowserPS5 يحتاج ملفات تشغيل في `/user/homebrew` (حجمها يقارب 400 ميغابايت) لا يحملها الـexFAT، ويحتاج عند كل فتح إلى إرسال `browser.elf` (14.9 ميغابايت) إلى elfldr على المنفذ 9021. على 14.23 هذا الإرسال هو نقطة الفشل المرجحة، وهي سبب توقف التطبيق بعد شاشة التحميل. الإصلاح العملي: إبقاء WebKit كما هو، وتغيير سطر الإقلاع ليطلب من elfldr تحميل `browser.elf` من مساره برسالة `file:` قصيرة بدل إرسال الملف كاملًا، وتغليف مجلد العنوان كـexFAT على طريقة Overdrive.
 
+هذا المستودع يحتوي التطبيق العملي كاملًا: سكربتات البناء والتغليف والتشغيل، وباتش مصدري نظيف لإصلاح الإقلاع في `title.cpp`، وبقية هذا الملف هي التقرير التقني نفسه.
+
+---
+
+## طريقة الاستخدام على 14.23
+
+### ما تحتاجه على الجهاز
+
+- PS5 على فيرموير 14.23 مع ElNino (أو أي elfldr على المنفذ 9021 يدعم `file:` URI).
+- kstuff + ShadowMountPlus.
+- شبكة محلية: الحاسب والجهاز على نفس الشبكة.
+
+### الخطوة 1: ثبّت `/user/homebrew` مرة واحدة
+
+المتصفح يحتاج ملفات تشغيل مشتركة (المكتبات، الخطوط، شهادات SSL، adblock، pdfjs) في `/user/homebrew`. هذه لا تأتي داخل صورة الـexFAT لأن ShadowMount+ يركّب مجلد العنوان فقط.
+
+ابنِ الحزمة أو نزّلها من مخرجات الـworkflow:
+
+```bash
+bash tools/build-all.sh
+```
+
+ينتج:
+
+- `dist/BrowserPS5.exfat` — صورة العنوان (جذرها محتويات مجلد `PPSA97024`).
+- `dist/user-homebrew.zip` — فك ضغطه على الجهاز بحيث يصبح `/user/homebrew/...`.
+
+انسخ `user-homebrew.zip` عبر FTP وفك ضغطه مرة واحدة، وانسخ `BrowserPS5.exfat` إلى `USB:/homebrew` أو `/data/homebrew` — ShadowMount+ سيركّبه ويظهر العنوان في الشاشة الرئيسية.
+
+### الخطوة 2: شغّل المتصفح (بدون تعديل أي ملف رسمي)
+
+على 14.23 إرسال `browser.elf` (14.9MB) عبر elfldr يفشل بعد ~130–147KB (BreadJS/elnino#53)، وهذا سبب خروج التطبيق بعد شاشة التحميل. الحل: أرسل سطرًا نصيًا واحدًا يطلب من elfldr تحميل الملف من القرص بنفسه:
+
+ويندوز (PowerShell):
+
+```powershell
+.\tools\start-via-fileuri.ps1 -Ip 192.168.1.50
+```
+
+لينكس/ماك:
+
+```bash
+bash tools/start-via-fileuri.sh 192.168.1.50
+```
+
+`browser.elf` يستمع على 9050 ثم يفتح العنوان بنفسه (`launch_title`)، والعنوان عند فتحه يتصل بـ9050 مباشرة ولا يحتاج إرسال شيء. بعد تشغيل السكربت افتح «BrowserPS5 RN» من الشاشة الرئيسية.
+
+### الخطوة 3: تحقق من السبب إن لم يعمل
+
+- أرسل `BrowserPS5-check.elf` الرسمي (112KB، أصغر بكثير من حد الفشل) إلى 9021 بأداة الإرسال المعتادة، ثم اقرأ `/data/homebrew/PPSA97024/BrowserPS5-check.txt`.
+- افتح `/data/homebrew/PPSA97024/browser-title.txt` — إن وجدت `FAIL sending /app0/browser.elf to elfldr: N of M bytes` فالمشكلة في النقل مؤكدة، والحل هو الخطوة 2 أو الباتش أدناه.
+- سجل المتصفح في `/app0/browser-run.txt` (داخل مجلد العنوان).
+
+### الإصلاح الدائم (باتش مصدري)
+
+الملف `patches/0001-title-file-uri-boot.patch` يعدّل دالة `start_browser()` في `poc/browser/title/title.cpp` من مستودع BrowserPS5 الأصلي: بدل قراءة `browser.elf` وإرساله عبر السوكت، ينسخ العنوان الملف محليًا إلى `/data/homebrew/browserps5-rn/browser.elf` ثم يرسل `file:/data/homebrew/browserps5-rn/browser.elf` سطرًا واحدًا. لا يتغير أي شيء آخر في WebKit أو العنوان. يُطبَّق عند إعادة بناء العنوان من المصدر الأصلي:
+
+```bash
+cd BrowserPS5/poc/browser/title   # نسخة من المستودع الأصلي
+patch -p1 < ../../patches/0001-title-file-uri-boot.patch
+bash build.sh                      # بنفس طريقة المستودع الأصلي
+```
+
+### ملفات هذا المستودع
+
+| الملف | الدور |
+|---|---|
+| `STATUS.md` | ملخص حالة المشروع وما تم بناؤه وتجريبه |
+| `tools/build-all.sh` | ينزّل rc17 الرسمي، يستخرج الحزمة الداخلية، يبني `BrowserPS5.exfat` و`user-homebrew.zip` |
+| `tools/exfat_image.py` | كاتب exFAT نقي ببايثون: يكتب الصورة كاملة (64K clusters) بدون mount أو root، على طريقة Overdrive، ومُتحقق منه بـfsck.exfat |
+| `tools/extract-release-pack.py` | يستخرج الأرشيف المضغوط (xz) من داخل `BrowserPS5.elf` الرسمي (338 ملفًا) |
+| `tools/start-via-fileuri.ps1` / `.sh` | تشغيل `browser.elf` عبر `file:` URI بدون تعديل الـeboot |
+| `patches/0001-title-file-uri-boot.patch` | إصلاح مصدري نظيف لدالة `start_browser()` |
+| `.github/workflows/build-exfat.yml` | بناء تلقائي في GitHub Actions (`workflow_dispatch`) على طريقة Overdrive |
+
 ---
 
 ## 1. ما الذي يفعله ps5-react فعلًا

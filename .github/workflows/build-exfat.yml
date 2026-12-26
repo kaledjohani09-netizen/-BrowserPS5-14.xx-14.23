@@ -1,0 +1,40 @@
+name: Build BrowserPS5.exfat (14.23)
+
+# Overdrive-style packaging (MyLuxy/overdrive .github/workflows/build.yml):
+# manual dispatch only, ubuntu runner, image built from the official
+# rc17 release payload. Produces BrowserPS5.exfat + user-homebrew.zip
+# as workflow artifacts.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Install exFAT checker (optional)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq exfatprogs unzip
+
+      - name: Build BrowserPS5.exfat and user-homebrew.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/build-all.sh "$RUNNER_TEMP/stage" "$RUNNER_TEMP/dist"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BrowserPS5-14.23
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 90

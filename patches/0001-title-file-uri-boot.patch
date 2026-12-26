@@ -1,0 +1,109 @@
+diff --git a/poc/browser/title/title.cpp b/poc/browser/title/title.cpp
+index f9915d3..3574d41 100644
+--- a/poc/browser/title/title.cpp
++++ b/poc/browser/title/title.cpp
+@@ -1321,26 +1321,53 @@ static void *browser_output_thread(void *arg)
+ 
+ static bool start_browser()
+ {
+-    const int fd = open(BROWSER_ELF, O_RDONLY);
+-    if (fd < 0) {
+-        report("FAIL no %s (%s): send the browser from the PC", BROWSER_ELF, strerror(errno));
++    /* 14.23 (BrowserPS5-14.23-Study): do NOT send browser.elf over the socket.
++     * On firmware 14.23 the elfldr connection dies after ~130-147 KB
++     * (BreadJS/elnino#53), so pushing 14.9 MB never finishes and the title
++     * leaves after the splash. Instead copy browser.elf to a known path on
++     * the real filesystem (a local copy, not a socket transfer) and ask
++     * elfldr to load it with a one-line "file:" URI, which elfldr reads from
++     * disk itself (ps5-payload-dev/elfldr uri.c). The payload then listens on
++     * LINK_PORT and the title connects as before. */
++    const char *elf_path = "/data/homebrew/browserps5-rn/browser.elf";
++    struct stat st;
++    if (stat(BROWSER_ELF, &st) || !S_ISREG(st.st_mode)) {
++        report("FAIL no %s (%s): put browser.elf next to the title", BROWSER_ELF, strerror(errno));
+         return false;
+     }
+-    struct stat st;
+-    char *elf = nullptr;
+-    size_t size = 0;
+-    if (!fstat(fd, &st) && st.st_size > 0 && (elf = (char *)malloc((size_t)st.st_size))) {
+-        while (size < (size_t)st.st_size) {
+-            const ssize_t n = read(fd, elf + size, (size_t)st.st_size - size);
+-            if (n <= 0)
+-                break;
+-            size += (size_t)n;
++    const int in = open(BROWSER_ELF, O_RDONLY);
++    if (in < 0) {
++        report("FAIL opening %s (%s)", BROWSER_ELF, strerror(errno));
++        return false;
++    }
++    /* /data/homebrew/browserps5-rn may not exist on a fresh install. */
++    mkdir("/data/homebrew", 0755);
++    mkdir("/data/homebrew/browserps5-rn", 0755);
++    const int out = open(elf_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
++    if (out < 0) {
++        report("FAIL cannot write %s (%s)", elf_path, strerror(errno));
++        close(in);
++        return false;
++    }
++    char buf[65536];
++    size_t copied = 0;
++    ssize_t n;
++    bool ok = true;
++    while ((n = read(in, buf, sizeof(buf))) > 0) {
++        size_t done = 0;
++        while (done < (size_t)n) {
++            const ssize_t w = write(out, buf + done, (size_t)n - done);
++            if (w <= 0) { ok = false; break; }
++            done += (size_t)w;
+         }
++        if (!ok)
++            break;
++        copied += (size_t)n;
+     }
+-    close(fd);
+-    if (!elf || size != (size_t)st.st_size) {
+-        report("FAIL reading %s: %zu bytes", BROWSER_ELF, size);
+-        free(elf);
++    close(in);
++    if (close(out) || !ok || copied != (size_t)st.st_size) {
++        report("FAIL copying %s to %s: %zu of %lld bytes", BROWSER_ELF, elf_path, copied,
++               (long long)st.st_size);
+         return false;
+     }
+ 
+@@ -1354,25 +1381,25 @@ static bool start_browser()
+         report("FAIL elfldr does not answer on 127.0.0.1:%d (%s)", ELFLDR_PORT, strerror(errno));
+         if (sock >= 0)
+             close(sock);
+-        free(elf);
+         return false;
+     }
+     const int yes = 1;
+     setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
++    char request[512];
++    const int len = snprintf(request, sizeof(request), "file:%s\n", elf_path);
+     size_t sent = 0;
+-    while (sent < size) {
+-        const ssize_t n = send(sock, elf + sent, size - sent, 0);
+-        if (n <= 0)
++    while (len > 0 && sent < (size_t)len) {
++        const ssize_t w = send(sock, request + sent, (size_t)len - sent, 0);
++        if (w <= 0)
+             break;
+-        sent += (size_t)n;
++        sent += (size_t)w;
+     }
+-    free(elf);
+-    if (sent != size) {
+-        report("FAIL sending %s to elfldr: %zu of %zu bytes (%s)", BROWSER_ELF, sent, size, strerror(errno));
++    if (len <= 0 || sent != (size_t)len) {
++        report("FAIL asking elfldr for %s: %zu of %d bytes (%s)", elf_path, sent, len, strerror(errno));
+         close(sock);
+         return false;
+     }
+-    report("sent %s (%zu bytes) to elfldr; its output goes to %s", BROWSER_ELF, size, BROWSER_LOG);
++    report("asked elfldr for %s (file: URI, %d bytes); its output goes to %s", elf_path, len, BROWSER_LOG);
+     pthread_t thread;
+     if (!pthread_create(&thread, nullptr, browser_output_thread, (void *)(intptr_t)sock))
+         pthread_detach(thread);
