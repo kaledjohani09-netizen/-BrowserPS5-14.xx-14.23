@@ -1,0 +1,63 @@
+name: Analyze eboot.bin (RC17)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  analyze:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install analysis tools (Python 3 + LLVM)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 llvm curl unzip
+
+      - name: Download official BrowserPS5 RC17 and extract eboot.bin
+        run: |
+          mkdir -p analysis/tmp
+          curl --fail --location --retry 3 \
+            "https://github.com/ramalhoboss/BrowserPS5/releases/download/v1.0.0-rc17/BrowserPS5-1.0.0-rc17.zip" \
+            -o analysis/tmp/rc17.zip
+          unzip -q analysis/tmp/rc17.zip -d analysis/tmp/official
+          release_dir="$(find analysis/tmp/official -type f -name BrowserPS5.elf -printf '%h\n' -quit)"
+          python3 tools/extract-release-pack.py "$release_dir/BrowserPS5.elf" analysis/tmp/stage
+          cp analysis/tmp/stage/data/homebrew/PPSA97024/eboot.bin analysis/eboot.bin.orig
+          sha256sum analysis/eboot.bin.orig > analysis/eboot.sha256.txt
+
+      - name: Dump SELF/ELF headers and search start_browser() references
+        run: |
+          python3 - <<'PY' > analysis/report.txt
+          import struct, hashlib
+          from pathlib import Path
+
+          data = Path("analysis/eboot.bin.orig").read_bytes()
+          print(f"eboot.bin.orig size: {len(data)} bytes")
+          print(f"eboot.bin.orig SHA256: {hashlib.sha256(data).hexdigest()}")
+          print(f"SELF magic: {data[:4].hex()}")
+          elf_off = data.find(b"\x7fELF")
+          print(f"Embedded ELF offset: {hex(elf_off)}")
+
+          targets = [
+              b"FAIL elfldr does not answer",
+              b"FAIL sending %s to elfldr",
+              b"FAIL no %s",
+              b"/app0/browser.elf",
+              b"/user/homebrew",
+              b"/data/homebrew",
+          ]
+          for t in targets:
+              idx = data.find(t)
+              print(f"{t.decode()!r}: file_off={hex(idx) if idx >= 0 else None}")
+          PY
+          cat analysis/report.txt
+
+      - name: Upload analysis report
+        uses: actions/upload-artifact@v4
+        with:
+          name: eboot-analysis-report
+          path: |
+            analysis/report.txt
+            analysis/eboot.sha256.txt
