@@ -122,7 +122,9 @@ if [ "${SKIP_BOOT_PAYLOAD:-0}" != "1" ]; then
             echo "build-all: downloading ps5-payload-sdk v0.50 (for payload/boot.c)"
             curl --fail --location --retry 3 "$sdk_url" --output "$tmp/sdk.zip"
             unzip -q "$tmp/sdk.zip" -d "$tmp/sdkx"
-            sdk_found="$(find "$tmp/sdkx" -maxdepth 2 -name prospero-clang -printf '%h\n' -quit)"
+            # The official archive nests as ps5-payload-sdk/bin/prospero-clang
+            # (depth 3 below the extraction dir) — search the whole tree.
+            sdk_found="$(find "$tmp/sdkx" -type f -name prospero-clang -printf '%h\n' -quit)"
             [ -n "$sdk_found" ] || die "prospero-clang not found in the SDK archive"
             # $sdk_found is <sdk>/bin; the SDK root is its parent.
             sdk_root="$(dirname "$sdk_found")"
