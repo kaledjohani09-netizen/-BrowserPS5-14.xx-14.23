@@ -56,7 +56,7 @@ jobs:
           PY
 
           llvm-readelf -h -l analysis/eboot.elf > analysis/elf-headers.txt 2>&1 || true
-          llvm-objdump -d --start-address=0x6070000 --stop-address=0x6077000 analysis/eboot.elf \
+          llvm-objdump -d --start-address=0x31600 --stop-address=0x31e00 analysis/eboot.elf \
             > analysis/start-browser-disasm.txt 2>&1 || true
 
           cat analysis/report.txt
