@@ -173,6 +173,25 @@ static int ask_elfldr(void) {
     return 0;
 }
 
+/* browser.elf ships in the TITLE folder (/app0/browser.elf), not inside
+ * the runtime tree — copy it next to the installed runtime so the
+ * file: URI below points at a real file. Skip-if-same-size like the rest. */
+static int install_browser_elf(void) {
+    struct stat st;
+    if (stat("/app0/browser.elf", &st) != 0) {
+        log_line("stat /app0/browser.elf: %s", strerror(errno));
+        return -1;
+    }
+    if (copy_file("/app0/browser.elf", BROWSER_ELF, st.st_size) != 0)
+        return -1;
+    if (stat(BROWSER_ELF, &st) != 0 || st.st_size == 0) {
+        log_line("FAIL %s missing/empty after copy (%s)", BROWSER_ELF, strerror(errno));
+        return -1;
+    }
+    log_line("browser.elf ready at %s (%lld bytes)", BROWSER_ELF, (long long)st.st_size);
+    return 0;
+}
+
 int main(void) {
     /* 1. Real filesystem root (payloads start jailed to their own root). */
     pid_t pid = getpid();
@@ -195,6 +214,15 @@ int main(void) {
         return EXIT_FAILURE;
     }
     log_line("runtime ready at %s", DEST_ROOT);
+
+    /* 2b. browser.elf lives in the title folder, not the runtime tree. */
+    if (install_browser_elf() != 0) {
+        log_line("FAIL browser.elf install incomplete — see lines above");
+        notify("BrowserPS5: browser.elf copy FAILED — check boot-payload.log");
+        if (logf) fclose(logf);
+        kernel_set_proc_rootdir(pid, rootdir);
+        return EXIT_FAILURE;
+    }
 
     /* 3. Ask elfldr to load browser.elf from disk (short file: URI). */
     if (ask_elfldr() != 0) {
