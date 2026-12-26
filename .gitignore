@@ -3,3 +3,4 @@ dist/
 stage/
 __pycache__/
 *.pyc
+analysis/eboot.bin.work
