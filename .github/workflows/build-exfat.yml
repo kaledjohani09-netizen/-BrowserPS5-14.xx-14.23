@@ -33,6 +33,23 @@ jobs:
           set -euo pipefail
           bash tools/build-all.sh "$RUNNER_TEMP/stage" "$RUNNER_TEMP/dist"
 
+      # Diagnostic stage payloads (payload/diag/*.c): isolate which step
+      # powers off the console on 14.23 — rootdir change, small write, or
+      # elfldr file: load. Built with the SDK downloaded by build-all.sh.
+      - name: Build diagnostic payloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$(find "$RUNNER_TEMP" -maxdepth 4 -type f -name prospero-clang -printf '%h\n' -quit | xargs dirname)"
+          test -n "$sdk" && test -x "$sdk/bin/prospero-clang"
+          mkdir -p "$RUNNER_TEMP/dist/diag"
+          for src in payload/diag/*.c; do
+            name="$(basename "$src" .c)"
+            "$sdk/bin/prospero-clang" -Wall -Werror -o "$RUNNER_TEMP/dist/diag/$name.elf" "$src"
+            "$sdk/bin/prospero-strip" "$RUNNER_TEMP/dist/diag/$name.elf"
+            ls -lh "$RUNNER_TEMP/dist/diag/$name.elf"
+          done
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
