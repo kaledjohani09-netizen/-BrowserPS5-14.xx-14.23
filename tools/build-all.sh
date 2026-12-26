@@ -1,33 +1,54 @@
 #!/usr/bin/env bash
 # BrowserPS5-14.23-Study — build-all.sh
 #
-# Builds the two deliverables from the official BrowserPS5 v1.0.0-rc17
-# release (ramalhoboss/BrowserPS5):
+# Builds ONE self-contained deliverable from the official BrowserPS5
+# v1.0.0-rc17 release (ramalhoboss/BrowserPS5):
 #
-#   1. BrowserPS5.exfat        — the PPSA97024 title folder contents at the
-#                                image root (Overdrive-style). ShadowMount+
-#                                mounts it; the title appears on the home
-#                                screen. Copy to USB:/homebrew or
-#                                /data/homebrew.
-#   2. user-homebrew.zip       — the shared runtime (lib/, browserps5-rn/,
-#                                etc/ssl, fonts, adblock, pdfjs) that must
-#                                live at /user/homebrew on the console.
-#                                Extract it once over FTP.
+#   BrowserPS5.exfat   — Overdrive-style image (64K clusters, image root =
+#                        title folder contents, ShadowMount+ mounts it and
+#                        the title appears on the home screen):
+#                          eboot.bin, browser.elf, no-sysime, sce_sys/, …
+#                          runtime/homebrew/…   (the full WebKit runtime:
+#                            lib/, browserps5-rn/full/, etc/, share/, …)
+#                        No separate user-homebrew.zip, nothing to copy
+#                        into /user/homebrew by hand.
+#   boot.elf           — automatic boot payload (payload/boot.c, open
+#                        ps5-payload-sdk). Sent once per boot to elfldr
+#                        9021 via tools/start-all.sh: it copies the
+#                        bundled runtime to /data/homebrew and asks
+#                        elfldr for browser.elf with a short file: URI.
 #
-# The release ELF is never sent to the console (116 MB does not fit through
-# elfldr on 14.23 — BreadJS/elnino#53). Its embedded xz tar is extracted
-# locally by tools/extract-release-pack.py instead.
+# 14.23 fixes baked in (no console-side manual step):
+#   1. /user/homebrew -> /data/homebrew, same-length in-place patch of
+#      eboot.bin, browser.elf, libWebKitFull, WebProcess, NetworkProcess
+#      and etc/fonts/fonts.conf (tools/patch_runtime_paths.py). Sizes and
+#      SELF/ELF layout are unchanged — no re-signing needed.
+#   2. browser.elf is loaded by elfldr from disk (file: URI), never
+#      pushed over the socket (14.23 kills large 9021 transfers after
+#      ~130-147 KB — BreadJS/elnino#53).
+#   3. "no-sysime" marker in the title folder disables the system
+#      keyboard library that SIGSEGVs on 14.23 (libSceCommonDialog).
+#
+# The release ELF is never sent to the console (116 MB does not fit
+# through elfldr on 14.23). Its embedded xz tar is extracted locally by
+# tools/extract-release-pack.py instead.
 #
 # usage: build-all.sh [stage-dir] [out-dir]
 #   defaults: ./stage ./dist
 #
-# Requirements: python3, unzip/zip, curl (fsck.exfat optional, for verification).
+# Requirements: python3, unzip, curl, nc (netcat, only for start-all),
+# fsck.exfat (optional, verification). The boot payload build needs the
+# ps5-payload-sdk: set PS5_PAYLOAD_SDK to a local checkout, or the
+# script downloads the official v0.50 release zip (~9 MB) into the
+# stage dir. Set SKIP_BOOT_PAYLOAD=1 to skip it (image still builds;
+# boot.elf will be missing and start-all.sh will refuse to run).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
 stage="${1:-$here/stage}"
 out="${2:-$here/dist}"
 release_url="https://github.com/ramalhoboss/BrowserPS5/releases/download/v1.0.0-rc17/BrowserPS5-1.0.0-rc17.zip"
+sdk_url="https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -65,15 +86,66 @@ touch "$title_dir/no-sysime"
 [ -f "$title_dir/no-sysime" ] || die "no-sysime marker missing in $title_dir"
 echo "build-all: no-sysime marker included (system keyboard disabled on 14.23)"
 
-echo "build-all: title folder -> $out/BrowserPS5.exfat"
-python3 "$here/tools/exfat_image.py" "$title_dir" "$out/BrowserPS5.exfat" BROWSERPS5 65536
+# --- Self-contained runtime: /user/homebrew -> /data/homebrew ----------
+# Work on copies so a re-run always starts from the pristine stage.
+app_dir="$tmp/app"
+mkdir -p "$app_dir/runtime"
+cp -a "$title_dir/." "$app_dir/"
+cp -a "$user_dir" "$app_dir/runtime/homebrew"
+
+echo "build-all: patching /user/homebrew -> /data/homebrew (same length, in place)"
+python3 "$here/tools/patch_runtime_paths.py" \
+    "$app_dir/eboot.bin" \
+    "$app_dir/browser.elf" \
+    "$app_dir/runtime/homebrew/lib/libWebKitFull.so.SOVERSION" \
+    "$app_dir/runtime/homebrew/browserps5-rn/full/WebProcess.elf" \
+    "$app_dir/runtime/homebrew/browserps5-rn/full/NetworkProcess.elf" \
+    "$app_dir/runtime/homebrew/etc/fonts/fonts.conf"
+# Fail loudly if anything still references the old prefix.
+if grep -rl "/user/homebrew" "$app_dir" >/dev/null 2>&1; then
+    die "unpatched /user/homebrew reference remains in the app folder"
+fi
+echo "build-all: no /user/homebrew reference left in the package"
+
+echo "build-all: app folder (title + runtime) -> $out/BrowserPS5.exfat"
+python3 "$here/tools/exfat_image.py" "$app_dir" "$out/BrowserPS5.exfat" BROWSERPS5 65536
 if command -v fsck.exfat >/dev/null; then
     fsck.exfat -n "$out/BrowserPS5.exfat"
 fi
 
-echo "build-all: shared runtime -> $out/user-homebrew.zip"
-(cd "$stage/user" && zip -qr "$out/user-homebrew.zip" homebrew)
-(cd "$out" && sha256sum BrowserPS5.exfat user-homebrew.zip > SHA256SUMS.txt)
+# --- Boot payload (payload/boot.c) --------------------------------------
+if [ "${SKIP_BOOT_PAYLOAD:-0}" != "1" ]; then
+    sdk="${PS5_PAYLOAD_SDK:-}"
+    if [ -z "$sdk" ] || [ ! -x "$sdk/bin/prospero-clang" ]; then
+        sdk="$stage/ps5-payload-sdk"
+        if [ ! -x "$sdk/bin/prospero-clang" ]; then
+            echo "build-all: downloading ps5-payload-sdk v0.50 (for payload/boot.c)"
+            curl --fail --location --retry 3 "$sdk_url" --output "$tmp/sdk.zip"
+            unzip -q "$tmp/sdk.zip" -d "$tmp/sdkx"
+            sdk_found="$(find "$tmp/sdkx" -maxdepth 2 -name prospero-clang -printf '%h\n' -quit)"
+            [ -n "$sdk_found" ] || die "prospero-clang not found in the SDK archive"
+            # $sdk_found is <sdk>/bin; the SDK root is its parent.
+            sdk_root="$(dirname "$sdk_found")"
+            rm -rf "$sdk"
+            mkdir -p "$(dirname "$sdk")"
+            cp -a "$sdk_root" "$sdk"
+        fi
+    fi
+    echo "build-all: building boot payload with $sdk/bin/prospero-clang"
+    "$sdk/bin/prospero-clang" -O2 -Wall -o "$out/boot.elf" "$here/payload/boot.c"
+    "$sdk/bin/prospero-strip" "$out/boot.elf"
+    ls -lh "$out/boot.elf"
+    # The 14.23 elfldr limit kills transfers after ~130-147 KB; the
+    # payload must stay comfortably below it or start-all.sh cannot
+    # deliver it. Fail the build instead of shipping a dead payload.
+    boot_bytes="$(stat -c%s "$out/boot.elf")"
+    [ "$boot_bytes" -lt 120000 ] || die "boot.elf is $boot_bytes bytes — too large for the 14.23 elfldr limit"
+    echo "build-all: boot.elf is $boot_bytes bytes (< 120000 limit)"
+else
+    echo "build-all: SKIP_BOOT_PAYLOAD=1 — boot.elf not built"
+fi
+
+(cd "$out" && sha256sum BrowserPS5.exfat boot.elf > SHA256SUMS.txt 2>/dev/null || sha256sum BrowserPS5.exfat > SHA256SUMS.txt)
 
 echo "build-all: done"
 ls -lh "$out"
