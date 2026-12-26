@@ -193,6 +193,11 @@ static int install_browser_elf(void) {
 }
 
 int main(void) {
+    /* First line, before anything else: proves the payload was received,
+     * loaded and entered — if this notification never appears, the
+     * problem is delivery/loading, not the copy logic below. */
+    notify("BrowserPS5 boot payload started");
+
     /* 1. Real filesystem root (payloads start jailed to their own root). */
     pid_t pid = getpid();
     intptr_t rootdir = kernel_get_proc_rootdir(pid);

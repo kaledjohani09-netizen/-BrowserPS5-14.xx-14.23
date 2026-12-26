@@ -66,9 +66,14 @@ mtools لا يدعم exFAT أصلًا، وmount/FUSE غير متاحين في ب
 | `payload/boot.c` | حمولة الإقلاع التلقائي (نسخ الـruntime + طلب `file:`) |
 | `tools/build-all.sh` | بناء `BrowserPS5.exfat` + `boot.elf` من rc17 الرسمي |
 | `tools/start-all.sh` | إرسال حمولة الإقلاع بأمر واحد من الحاسب |
+| `tools/start-all.ps1` | نفس الإرسال من ويندوز (PowerShell، بدون `nc`) |
 | `tools/start-via-fileuri.sh` / `.ps1` | الطريقة اليدوية القديمة (بدون حمولة إقلاع) |
 | `patches/0001-title-file-uri-boot.patch` | إصلاح مصدري نظيف لدالة `start_browser()` (لمن يعيد بناء العنوان من المصدر) |
 | `.github/workflows/build-exfat.yml` | بناء تلقائي في GitHub Actions |
+
+## تشخيص «الحمولة ما ترسل» (مُصلح 2026-12-26)
+
+الحمولة تبدأ الآن بأول سطر: إشعار فوري «BrowserPS5 boot payload started» قبل أي شيء آخر. إن ظهر هذا الإشعار فالحمولة وصلت وحُمّلت وبدأت فعلًا، وأي فشل بعدها يظهر في سجل `boot-payload.log`. إن لم يظهر أبدًا فالمشكلة في الوصول إلى 9021 (IP/elfldr/الشبكة) — سكربت الإرسال يطبع الخطأ الدقيق وعدد البايتات المرسلة. الإرسال نفسه مُختبَر محليًا ضد خادم TCP تجريبي: 99,568 بايت تصل مطابقة بايت-بايت (SHA256 متطابق) عبر `start-all.sh` (Python `sendall`) و`start-all.ps1` (PowerShell `TcpClient`).
 
 ## ما لا يمكن تحقيقه بهذا الطريق
 
