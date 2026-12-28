@@ -32,6 +32,22 @@
  * Log: /data/homebrew/browserps5-rn/boot-payload.log
  * On-screen notification reports progress/failure.
  *
+ * NexHEN / kstuff stack support (firmware 14.xx, added 2026-12-28):
+ *   - NexHEN v1.50 (ItsJokerZz/nexHEN) replaces etaHEN: it bundles
+ *     elfldr-nxg on 9021 plus kstuff-ng. elfldr-nxg accepts the same
+ *     "file:/path" URI on 9021 as the old elfldr (verified in
+ *     ps-payload-dev/elfldr-nxg README), and unlike old elfldr it runs
+ *     payloads in separate processes, so a crashed payload does not kill
+ *     the loader. This payload therefore works unchanged on both loaders.
+ *   - A custom kstuff build (e.g. kstuff-ng-p2k v1.05.2 by Pharaoh2k) is
+ *     NOT sent over 9021 alongside NexHEN; per NexHEN docs it goes to
+ *     /data/nexHEN/assets/services/kstuff.elf and NexHEN loads it instead
+ *     of the bundled kstuff-ng. This payload only detects and logs which
+ *     kstuff is in place; it never loads kstuff itself.
+ *   - ask_elfldr() retries for up to ~15 s: while NexHEN is still booting
+ *     (or right after elfldr-nxg replaces the old loader on 9021) a single
+ *     connect can fail or be refused even though the loader comes up.
+ *
  * Usage (once per boot, before opening the title):
  *   send payload/boot.elf to elfldr:9021 (any sender), then open
  *   BrowserPS5 RN from the home screen. tools/start-all.sh does both.
@@ -64,6 +80,9 @@ extern int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int
 #define BROWSER_ELF "/data/homebrew/browserps5-rn/browser.elf"
 #define LOG_FILE    "/data/homebrew/browserps5-rn/boot-payload.log"
 #define ELFLDR_PORT 9021
+#define NEXHEN_DIR   "/data/nexHEN"
+#define NEXHEN_KSTUFF "/data/nexHEN/assets/services/kstuff.elf"
+#define NEXHEN_ELFLDR "/data/nexHEN/assets/services/elfldr-nxg.elf"
 
 static FILE *logf;
 
@@ -151,17 +170,48 @@ static int copy_tree(const char *src_dir, const char *dst_dir) {
     return rc;
 }
 
-static int ask_elfldr(void) {
+/* Report which HEN/kstuff stack is resident, without touching it.
+ * NexHEN v1.50 on 14.xx: elfldr-nxg serves 9021 and kstuff-ng is bundled.
+ * A custom kstuff.elf in the services dir (e.g. kstuff-ng-p2k) replaces
+ * the bundled one. Old etaHEN leaves /data/etaHEN behind but is replaced
+ * by NexHEN with no reboot. Detection is log-only: the file: URI below
+ * works on both the old elfldr and elfldr-nxg. */
+static void detect_stack(void) {
+    struct stat st;
+    if (stat(NEXHEN_DIR, &st) == 0) {
+        log_line("stack: NexHEN dir present (%s)", NEXHEN_DIR);
+        if (stat(NEXHEN_KSTUFF, &st) == 0)
+            log_line("stack: custom kstuff at %s (%lld bytes) — NexHEN loads this instead of bundled kstuff-ng",
+                     NEXHEN_KSTUFF, (long long)st.st_size);
+        else
+            log_line("stack: no custom kstuff.elf — NexHEN bundled kstuff-ng in use");
+        if (stat(NEXHEN_ELFLDR, &st) == 0)
+            log_line("stack: elfldr-nxg asset present (%lld bytes) — loader on 9021 is elfldr-nxg",
+                     (long long)st.st_size);
+        else
+            log_line("stack: elfldr-nxg asset not found by that name (loader may be built-in)");
+    } else if (stat("/data/etaHEN", &st) == 0) {
+        log_line("stack: etaHEN dir present, no NexHEN dir — old loader/kstuff may be resident");
+    } else {
+        log_line("stack: neither NexHEN nor etaHEN dir found");
+    }
+}
+
+static int ask_elfldr_once(void) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) { log_line("socket: %s", strerror(errno)); return -1; }
+    struct timeval tv; tv.tv_sec = 3; tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(ELFLDR_PORT);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        log_line("connect 127.0.0.1:%d: %s", ELFLDR_PORT, strerror(errno));
+        int e = errno;
         close(sock);
+        errno = e;
         return -1;
     }
     char req[512];
@@ -169,8 +219,23 @@ static int ask_elfldr(void) {
     ssize_t sent = send(sock, req, (size_t)len, 0);
     close(sock);
     if (sent != len) { log_line("elfldr request: %zd of %d bytes", sent, len); return -1; }
-    log_line("asked elfldr for file:%s", BROWSER_ELF);
+    log_line("asked loader (elfldr/elfldr-nxg) for file:%s", BROWSER_ELF);
     return 0;
+}
+
+/* Retry: right after NexHEN boots, elfldr-nxg replaces the old loader on
+ * 9021; a single-shot connect can be refused during that handover.
+ * elfldr-nxg runs payloads in separate processes, so asking again is safe
+ * (a duplicate browser.elf spawn is harmless — the title finds the
+ * already-listening UIProcess on 9050). */
+static int ask_elfldr(void) {
+    for (int attempt = 1; attempt <= 15; attempt++) {
+        if (ask_elfldr_once() == 0) return 0;
+        log_line("loader connect attempt %d/15 failed (%s) — retrying in 1s",
+                 attempt, strerror(errno));
+        sleep(1);
+    }
+    return -1;
 }
 
 /* browser.elf ships in the TITLE folder (/app0/browser.elf), not inside
@@ -207,6 +272,7 @@ int main(void) {
     mkdir("/data/homebrew/browserps5-rn", 0755);
     logf = fopen(LOG_FILE, "a");
     log_line("BrowserPS5 boot payload starting (pid %d)", pid);
+    detect_stack();
     notify("BrowserPS5: preparing runtime (first boot copies ~230 MB)...");
 
     /* 2. Install the bundled runtime to /data/homebrew. */
@@ -229,9 +295,10 @@ int main(void) {
         return EXIT_FAILURE;
     }
 
-    /* 3. Ask elfldr to load browser.elf from disk (short file: URI). */
+    /* 3. Ask the loader on 9021 (old elfldr or NexHEN's elfldr-nxg) to
+     *    load browser.elf from disk (short file: URI). */
     if (ask_elfldr() != 0) {
-        notify("BrowserPS5: elfldr did not answer on 9021");
+        notify("BrowserPS5: loader did not answer on 9021 (check NexHEN is loaded)");
         if (logf) fclose(logf);
         kernel_set_proc_rootdir(pid, rootdir);
         return EXIT_FAILURE;

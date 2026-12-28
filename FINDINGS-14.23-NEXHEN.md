@@ -1,0 +1,103 @@
+# اكتشافات 14.23 مع NexHEN — الحل النهائي لمشكلة "يرسل ولا يشتغل"
+
+تاريخ الاكتشاف: 2026-12-28 — جهاز PS5 على فيرموير 14.23، IP: 10.156.83.13
+
+## الخلاصة في سطر واحد
+
+المشكلة مو في الجهاز ولا في NexHEN ولا في kstuff — المشكلة إن `boot.elf` وكل حمولاتنا القديمة انبنت بـSDK قديم (`ps5-payload-sdk` من John Törnblom)، والـcrt تبعه ينهار على 14.23 قبل ما يوصل `main`. الحل: إعادة البناء بنفس الـSDK الحديث اللي بنى NexHEN وelfldr-nxg (`ps-payload-dev/sdk-nxg`).
+
+## الأعراض
+
+- من PS5Upload: أي حمولة من عندنا (hello, diag1/2/3, boot) تقول "تم الإرسال" لكن ما يطلع أي إشعار على الجهاز.
+- بالمقابل: NexHEN v1.50 وkstuff-ng-p2k v1.05.2 تُرسل وتشتغل فوراً على نفس الجهاز ونفس المنفذ 9021.
+- PS5Upload نفسه يوثق في الـFAQ: *"Sending bytes does not confirm execution"* — "تم الإرسال" معناها انكتبت البايتات في السوكت فقط.
+
+## التحليل العميق — المقارنة مع الحمولات الشغالة
+
+نزّلنا الحمولتين الشغالين من ريليزاتهم الرسمية وقارناهم بملفنا على مستوى الـELF:
+
+| | NexHEN v1.50 (شغال) | kstuff-p2k (شغال) | boot.elf القديم (ما اشتغل) |
+|---|---|---|---|
+| الدخول `e_entry` | `0x0` | `0x131a40` | `0x60` |
+| بايتات الدخول | `_start` صحيح | `_start` صحيح | `__crt_start` مباشرة |
+| المكتبات | libkernel_web + LibcInternal + Net | libkernel + SystemService + UserService + LibcInternal + Net | libkernel_web + LibcInternal + Net |
+
+### اكتشاف 1 — الدخول الخاطئ (عطل أول)
+
+قريت كود elfldr-nxg المصدري (`ps-payload-dev/elfldr-nxg`، ملف `source/ps5/elfldr.c`): الـloader يحسب مكان التنفيذ `base_addr + e_entry - min_vaddr` وينط له مباشرة، بدون ما ينادي أي شيء قبله. الـ`_start` الحقيقي في أي حمولة SDK هو أول كود عند العنوان 0: يحفظ الـstack، يظبط محاذاته، ينادي `__crt_start`، ثم يرجع الـstack لمكانه.
+
+حمولاتنا القديمة كانت مبنية بخدعة `-Wl,-e,__crt_start` فصار دخولها `0x60` = `__crt_start` مباشرة، متخطية `_start`. الـcrt مصمم يُنادى من `_start` بعد حفظ الـstack — الدخول المباشر له يخليه ينهار قبل `main` وقبل أول إشعار. هذا وحده يفسر "يرسل ولا يصير شيء" لكل ملفات `payloads-fixed2`.
+
+لكن — حتى بعد إصلاح الدخول لـ`0x0` (بناء بدون الخدعة، تفكيك البايتات متطابق مع NexHEN حرفياً) — النسخة القديمة ما زالت ما اشتغلت. ففي عطل ثانٍ أعمق.
+
+### اكتشاف 2 — الـSDK القديم هو العطل الجذري (السبب الحقيقي)
+
+`boot.elf` الأصلي وكل ملفات diag مبنية بـ`ps5-payload-sdk` القديم. هذا الـSDK يدمج ثوابت `KERNEL_OFFSET_*` وتهيئة crt ثقيلة (`__kernel_init` وغيره) مبنية على كيرنل فيرمويرات قديمة. على 14.23 تنهار هذي التهيئة قبل دخول `main` أصلاً.
+
+الدليل الحاسم — حمولة اختبار واحدة:
+
+- كتبنا `hello.c` صغير جداً: إشعار واحد فقط، بدون `kernel.h`، بدون ملفات، بدون أي اعتماد.
+- بنيناها مرتين: مرة بالـSDK القديم، ومرة بـ`sdk-nxg` الحديث (نفس مشروع NexHEN وelfldr-nxg).
+- القديمة: ما طلع شيء. **الحديثة: طلع الإشعار على الجهاز فوراً** — المستخدم أكد بنفسه: "والله طلع ضبط".
+
+إذن: الجهاز سليم، الـloader (elfldr-nxg المدمج مع NexHEN) سليم، منفذ 9021 سليم، PS5Upload سليم. العطل الوحيد كان الـtoolchain.
+
+ملاحظة جانبية: قارنا قيم `KERNEL_OFFSET_PROC_P_FD` بين الحديث والقديم وطلعت متطابقة (72) — الفرق مو في القيم، الفرق في الـcrt وطريقة حل الرموز.
+
+## سلسلة 14.xx — كيف تعمل فعلياً
+
+من توثيق NexHEN الرسمي وريبو ElNino:
+
+- كل فيرموير له offsets وcalibration خاصة به. ElNino يدعم 14.00 و14.10 و14.20 و14.22 و14.23 و14.40 و14.42 بملفات منفصلة لكل واحد.
+- NexHEN v1.50 يعلن دعماً كاملاً لـ14.00–14.42. يشغّل `elfldr-nxg` على 9021 (خدمات بصيغة `*-nxg` في `/data/nexHEN/assets/services/`) ويحمل kstuff-ng مدمجاً معه.
+- kstuff مخصص (مثل kstuff-ng-p2k v1.05.2) لا يُرسل كحمولة منفصلة فوق NexHEN — يوضع في `/data/nexHEN/assets/services/kstuff.elf` وNexHEN يحمله بدل المدمج. تكديس أكثر من kstuff واحد يسبب تعارض (وفيه تقارير عن إطفاء الجهاز).
+- ملاحظة تحقق: ريليز kstuff-ng-p2k v1.05.2 موثق على 13.60 وإصلاحات الأوفسيت فيه مذكورة لحد 14.22 — لكنه شغال فعلياً عند المستخدم على 14.23 ضمن ستاك NexHEN. الأصل الموثق رسمياً لـ14.xx هو الـkstuff المدمج مع NexHEN.
+
+## ما تغيّر في الكود
+
+في `payload/boot.c`:
+
+1. `detect_stack()` — عند بدء التشغيل يكتب في اللوق أي ستاك موجود: NexHEN + kstuff مخصص في مسار `assets/services/kstuff.elf`، أو NexHEN بالـkstuff المدمج، أو etaHEN قديم فقط. ما يلمس أي شيء — تسجيل فقط.
+2. `ask_elfldr()` صارت تعيد المحاولة 15 مرة (ثانية بين كل محاولة، مهلة سوكت 3 ثواني): وقت إقلاع NexHEN الـelfldr-nxg يستلم 9021 بدل الـloader القديم، وأول اتصال ممكن ينرفض أثناء التسليم. إعادة المحاولة آمنة لأن elfldr-nxg يشغّل كل حمولة في عملية مستقلة.
+3. آلية `file:` بدون تغيير — متحقق منها من README الرسمي لمشروع elfldr-nxg: `echo 'file:/data/payload.elf'` على 9021 يعمل بنفس الطريقة على الـloader القديم والجديد.
+
+## طريقة البناء الصحيحة من الحين فصاعداً
+
+```bash
+# الـSDK الحديث (نفس اللي بنى NexHEN)
+export PS5_PAYLOAD_SDK=/path/to/sdk5   # تثبيت sdk-nxg لـps5
+export PATH=/usr/lib/llvm-20/bin:$PATH
+
+prospero-clang -O2 -Wall -o boot.elf payload/boot.c
+# ملاحظة: بدون أي -Wl,-e — الدخول الافتراضي _start عند 0x0 هو الصح
+```
+
+تحقق سريع من أي حمولة قبل إرسالها:
+
+```bash
+python3 -c "
+import struct
+d=open('boot.elf','rb').read(64)
+print('entry=%#x'%struct.unpack_from('<Q',d,24)[0])  # لازم 0x0
+"
+```
+
+## طريقة التشغيل على الجهاز (14.23 + NexHEN + kstuff-p2k شغالين)
+
+1. تأكد إن NexHEN محمّل (إشعار NexHEN / الـinstaller على 9090 جاهز).
+2. أرسل `boot.elf` (النسخة الحديثة) من PS5Upload إلى 9021 — أو من الطرفية.
+3. الإشعارات المتوقعة بالترتيب:
+   - `BrowserPS5 boot payload started`
+   - `BrowserPS5: preparing runtime (first boot copies ~230 MB)...`
+   - `BrowserPS5: browser starting — open BrowserPS5 RN`
+4. افتح لعبة BrowserPS5 RN من الشاشة الرئيسية.
+5. اللوق عند أي توقف: `/data/homebrew/browserps5-rn/boot-payload.log` — ابحث عن سطور `stack:`.
+
+## مصادر
+
+- NexHEN v1.50: https://github.com/ItsJokerZz/nexHEN/releases/tag/v1.50
+- kstuff-ng-p2k: https://github.com/Pharaoh2k/kstuff-ng-p2k/releases
+- elfldr-nxg: https://github.com/ps-payload-dev/elfldr-nxg (README + `source/ps5/elfldr.c`)
+- sdk-nxg الحديث: https://github.com/ps-payload-dev/sdk-nxg
+- PS5Upload: https://github.com/phantomptr/ps5upload (FAQ: "Sending bytes does not confirm execution")
+- ElNino (دعم 14.xx بملفات لكل فيرموير): https://github.com/BreadJS/elnino
