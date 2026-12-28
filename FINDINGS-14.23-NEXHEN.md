@@ -140,3 +140,34 @@ print('entry=%#x'%struct.unpack_from('<Q',d,24)[0])  # لازم 0x0
 - sdk-nxg الحديث: https://github.com/ps-payload-dev/sdk-nxg
 - PS5Upload: https://github.com/phantomptr/ps5upload (FAQ: "Sending bytes does not confirm execution")
 - ElNino (دعم 14.xx بملفات لكل فيرموير): https://github.com/BreadJS/elnino
+
+
+## مراجعة رسالة `Error reading URI payload` من المصدر (2026-12-28)
+
+راجعت مصدر `ps-payload-dev/elfldr-nxg` بدل استنتاج السبب من نص الخطأ وحده. النتيجة تصحح بعض الفرضيات السابقة:
+
+- **الشرطة `/` لا تُحذف:** في `source/shared/uri.c`, `uri_get_path()` يحدد `begin = uri + i + 1` عند النقطتين في `file:/...`، أي عند الشرطة نفسها. لذلك `file:/data/homebrew/...` يتحول إلى المسار المطلق `/data/homebrew/...`، لا إلى `data/...` نسبي.
+- **الـcwd ليس سببًا مرجحًا في هذه النسخة:** خدمة `socksrv` تنفذ `chdir("/")` عند بدء التشغيل. كما أن `bootstrap.c` يرفع rootdir ويزيل jaildir قبل إنشاء الخدمة؛ و`elfldr_spawn_legacy()` يمرر `/` كـcwd. هذا الحكم خاص بمصدر elfldr-nxg الذي تمت مراجعته؛ يجب مطابقة binary الموجود على الجهاز مع هذا المصدر قبل تعميمه.
+- **صيغة الطلب وطوله سليمان بحسب `boot.c`:** الطلب الحالي هو `file:/data/homebrew/browserps5-rn/browser.elf\n` بطول 46 بايت شاملًا newline (45 بايت بدونه). قارئ URI يتوقف عند newline، ويقبل أيضًا EOF. لا يوجد دليل في اللوغ أن غياب newline هو السبب.
+- **الخطأ المعروض لا يميز السبب:** `on_connection()` يرسل النص نفسه إذا فشل `payload_readuri()` أو إذا فشل `uri_get_content()`. والثاني يشمل فشل فتح الملف أو seek/ftell أو التخصيص أو القراءة/الإغلاق. لذلك اللوغ الحالي لا يثبت أن السبب cwd أو حجم 14.9MB أو صلاحيات الملف.
+- **ما نعرفه من سجل الإقلاع:** النسخ إلى المسار المستهدف اكتمل بالعدد المتوقع (14,933,600 بايت) وطلب `file:` أُرسل. هذا يثبت النسخ/الإرسال من منظور `boot.c` فقط، ولا يثبت أن عملية elfldr نفسها استطاعت فتح الملف أو تخصيص buffer له.
+
+### اختبار فاصل عملي من الحاسب
+
+استخدم أداة `tools/probe-fileuri.py` بعد بناء/إتاحة النسخة المحلية. ابدأ بملف السجل الموجود على الجهاز، وهو ملف نصي وليس ELF:
+
+```bash
+python3 tools/probe-fileuri.py <IP-PS5> /data/homebrew/browserps5-rn/boot-payload.log
+```
+
+إذا أعاد loader `Error spawning payload` فهذا **نجاح تشخيصي**: URI فُكّ والملف قُرئ، ثم رُفض فقط لأنه ليس ELF. أما `Error reading URI payload` في هذا الاختبار فيعني أن الملف لم يُقرأ من منظور خدمة loader (أو أن طلب URI نفسه لم يُحلل)، فنركز على نسخة loader/rootdir/المسار قبل حجم الملف.
+
+ثم اختبر الملف الفعلي:
+
+```bash
+python3 tools/probe-fileuri.py <IP-PS5> /data/homebrew/browserps5-rn/browser.elf
+```
+
+قارن الردين واحفظ المخرجات. إذا نجح اختبار السجل برسالة `Error spawning payload` بينما اختبار `browser.elf` يعيد `Error reading URI payload`، فقد عزلنا المشكلة إلى قراءة الملف الكبير أو تخصيص/قراءة محتواه، وليس إلى حذف الشرطة أو cwd. وإذا لم يظهر رد نصي، افحص `browser-title.txt` و`boot-payload.log` لأن التحميل قد يكون قُبل أو أُغلق الاتصال بعد بدء العملية.
+
+الأداة لا تعدل الجهاز ولا تحمّل ملفًا جديدًا؛ إنها تطلب من loader قراءة المسار المحدد، لذا ابدأ بملف السجل غير التنفيذي. لا أعتبر السبب الجذري محسومًا إلى أن تتوفر نتيجة الاختبارين أو errno من سجل خدمة elfldr المطابقة للنسخة العاملة على الجهاز.
