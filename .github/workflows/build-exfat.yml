@@ -1,14 +1,23 @@
 name: Build BrowserPS5.exfat (14.23)
 
 # Overdrive-style packaging (MyLuxy/overdrive .github/workflows/build.yml):
-# manual dispatch only, ubuntu runner, ONE self-contained image built
-# from the official rc17 release payload (title + WebKit runtime under
-# /data/homebrew, paths patched in place) plus the automatic boot
+# ONE self-contained image built from the official rc17 release payload
+# (title + WebKit runtime under /data/homebrew, paths patched in place,
+# start_browser() patched to send the file: URI) plus the automatic boot
 # payload (payload/boot.c). No user-homebrew.zip any more — nothing to
 # copy into /user/homebrew by hand.
+#
+# The boot payload MUST be built with the modern ps-payload-dev/sdk-nxg
+# (the SDK behind NexHEN/elfldr-nxg). The old ps5-payload-sdk v0.50 crt
+# crashes on firmware 14.23 before main() — proven on console
+# 2026-12-28 (see FINDINGS-14.23-NEXHEN.md). tools/build-all.sh enforces
+# this: it refuses to build without PS5_PAYLOAD_SDK pointing at an
+# installed sdk-nxg tree, and verifies boot.elf entry == 0x0.
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -20,12 +29,36 @@ jobs:
       - name: Check out this repository
         uses: actions/checkout@v4
 
-      - name: Install exFAT checker
+      - name: Install build tools (exFAT checker + LLVM 20)
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq exfatprogs unzip netcat-openbsd
+          sudo apt-get install -y -qq exfatprogs unzip netcat-openbsd wget gpg
+          # LLVM 20 from apt.llvm.org (ubuntu-24.04 ships older defaults;
+          # sdk-nxg accepts >=15, but 20 is the version this build was
+          # verified with locally).
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq llvm-20 lld-20 clang-20
+
+      # Modern SDK (ps-payload-dev/sdk-nxg) — same toolchain family as
+      # NexHEN v1.50 / elfldr-nxg. Installed into the runner temp dir and
+      # exported for every later step via $GITHUB_ENV. Mirrors the SDK's
+      # own ci.sh: NO_SETENV=1 make ps5 clean install with DESTDIR set.
+      - name: Install modern sdk-nxg (PS5_PAYLOAD_SDK)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/ps-payload-dev/sdk-nxg "$RUNNER_TEMP/sdk-nxg"
+          export LLVM_CONFIG=/usr/bin/llvm-config-20
+          export DESTDIR="$RUNNER_TEMP/sdk5"
+          NO_SETENV=1 make -C "$RUNNER_TEMP/sdk-nxg" ps5 clean install
+          test -x "$RUNNER_TEMP/sdk5/bin/prospero-clang"
+          test -f "$RUNNER_TEMP/sdk5/target/lib/crt1.o"
+          echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/sdk5" >> "$GITHUB_ENV"
+          echo "PATH=$RUNNER_TEMP/sdk5/bin:$PATH" >> "$GITHUB_ENV"
 
       - name: Build BrowserPS5.exfat and boot.elf
         shell: bash
@@ -35,18 +68,22 @@ jobs:
 
       # Diagnostic stage payloads (payload/diag/*.c): isolate which step
       # powers off the console on 14.23 — rootdir change, small write, or
-      # elfldr file: load. Built with the SDK downloaded by build-all.sh.
+      # elfldr file: load. Built with the same modern sdk-nxg.
       - name: Build diagnostic payloads
         shell: bash
         run: |
           set -euo pipefail
-          sdk="$(find "$RUNNER_TEMP" -maxdepth 4 -type f -name prospero-clang -printf '%h\n' -quit | xargs dirname)"
-          test -n "$sdk" && test -x "$sdk/bin/prospero-clang"
+          sdk="${PS5_PAYLOAD_SDK:?PS5_PAYLOAD_SDK not set — sdk-nxg install step failed}"
+          test -x "$sdk/bin/prospero-clang"
           mkdir -p "$RUNNER_TEMP/dist/diag"
           for src in payload/diag/*.c; do
             name="$(basename "$src" .c)"
             "$sdk/bin/prospero-clang" -Wall -Werror -o "$RUNNER_TEMP/dist/diag/$name.elf" "$src"
-            "$sdk/bin/prospero-strip" "$RUNNER_TEMP/dist/diag/$name.elf"
+            if [ -x "$sdk/bin/prospero-strip" ]; then
+              "$sdk/bin/prospero-strip" "$RUNNER_TEMP/dist/diag/$name.elf"
+            elif command -v llvm-strip-20 >/dev/null; then
+              llvm-strip-20 "$RUNNER_TEMP/dist/diag/$name.elf"
+            fi
             ls -lh "$RUNNER_TEMP/dist/diag/$name.elf"
           done
 

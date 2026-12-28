@@ -28,6 +28,12 @@
 #      ~130-147 KB — BreadJS/elnino#53).
 #   3. "no-sysime" marker in the title folder disables the system
 #      keyboard library that SIGSEGVs on 14.23 (libSceCommonDialog).
+#   4. start_browser() in eboot.bin is patched to send the short file:
+#      URI instead of pushing browser.elf raw over TCP
+#      (tools/patch_start_browser.py). WITHOUT this patch the title itself
+#      tries the raw 14.9 MB send, dies mid-transfer on 14.23, and the app
+#      closes after a few seconds — the boot payload alone cannot save it
+#      unless it runs first and the title finds UIProcess already listening.
 #
 # The release ELF is never sent to the console (116 MB does not fit
 # through elfldr on 14.23). Its embedded xz tar is extracted locally by
@@ -38,10 +44,11 @@
 #
 # Requirements: python3, unzip, curl, nc (netcat, only for start-all),
 # fsck.exfat (optional, verification). The boot payload build needs the
-# ps5-payload-sdk: set PS5_PAYLOAD_SDK to a local checkout, or the
-# script downloads the official v0.50 release zip (~9 MB) into the
-# stage dir. Set SKIP_BOOT_PAYLOAD=1 to skip it (image still builds;
-# boot.elf will be missing and start-all.sh will refuse to run).
+# MODERN sdk-nxg (ps-payload-dev/sdk-nxg, PS5_PAYLOAD_SDK) — the old
+# ps5-payload-sdk v0.50 crt crashes on 14.23 before main() (proven on
+# console 2026-12-28, see FINDINGS-14.23-NEXHEN.md). Set
+# SKIP_BOOT_PAYLOAD=1 to skip it (image still builds; boot.elf will be
+# missing and start-all.sh will refuse to run).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -107,36 +114,48 @@ if grep -rl "/user/homebrew" "$app_dir" >/dev/null 2>&1; then
 fi
 echo "build-all: no /user/homebrew reference left in the package"
 
+# --- start_browser() file: URI patch (fix 4) -----------------------------
+# Must run AFTER the path patch: patch_start_browser.py accepts the
+# path-patched RC17 eboot (KNOWN_SHA256) and verifies every site byte
+# before writing. Fail loudly if the eboot is not the expected RC17 build.
+echo "build-all: patching start_browser() to use file: URI (tools/patch_start_browser.py)"
+python3 "$here/tools/patch_start_browser.py" "$app_dir/eboot.bin"
+rm -f "$app_dir/eboot.bin.bak"
+echo "build-all: start_browser() now sends file:/data/homebrew/browserps5-rn/browser.elf"
+
 echo "build-all: app folder (title + runtime) -> $out/BrowserPS5.exfat"
 python3 "$here/tools/exfat_image.py" "$app_dir" "$out/BrowserPS5.exfat" BROWSERPS5 65536
 if command -v fsck.exfat >/dev/null; then
     fsck.exfat -n "$out/BrowserPS5.exfat"
 fi
 
-# --- Boot payload (payload/boot.c) --------------------------------------
+# --- Boot payload (payload/boot.c) — MODERN sdk-nxg ONLY ------------------
+# The old ps5-payload-sdk (John Tornblom, v0.50) crt crashes on firmware
+# 14.23 before main() — every payload built with it silently showed
+# nothing on the console while NexHEN/kstuff worked. Proven 2026-12-28
+# with a notification-only test payload (see FINDINGS-14.23-NEXHEN.md).
+# NexHEN and elfldr-nxg are built with ps-payload-dev/sdk-nxg, so this
+# payload is built with the same SDK. PS5_PAYLOAD_SDK must point at an
+# installed sdk-nxg PS5 tree (prospero-clang + target/lib/crt1.o).
 if [ "${SKIP_BOOT_PAYLOAD:-0}" != "1" ]; then
     sdk="${PS5_PAYLOAD_SDK:-}"
     if [ -z "$sdk" ] || [ ! -x "$sdk/bin/prospero-clang" ]; then
-        sdk="$stage/ps5-payload-sdk"
-        if [ ! -x "$sdk/bin/prospero-clang" ]; then
-            echo "build-all: downloading ps5-payload-sdk v0.50 (for payload/boot.c)"
-            curl --fail --location --retry 3 "$sdk_url" --output "$tmp/sdk.zip"
-            unzip -q "$tmp/sdk.zip" -d "$tmp/sdkx"
-            # The official archive nests as ps5-payload-sdk/bin/prospero-clang
-            # (depth 3 below the extraction dir) — search the whole tree.
-            sdk_found="$(find "$tmp/sdkx" -type f -name prospero-clang -printf '%h\n' -quit)"
-            [ -n "$sdk_found" ] || die "prospero-clang not found in the SDK archive"
-            # $sdk_found is <sdk>/bin; the SDK root is its parent.
-            sdk_root="$(dirname "$sdk_found")"
-            rm -rf "$sdk"
-            mkdir -p "$(dirname "$sdk")"
-            cp -a "$sdk_root" "$sdk"
-        fi
+        die "PS5_PAYLOAD_SDK must point at an installed sdk-nxg PS5 tree (modern SDK). The old ps5-payload-sdk v0.50 build crashes on 14.23 — see FINDINGS-14.23-NEXHEN.md. Install: git clone https://github.com/ps-payload-dev/sdk-nxg && make ps5 install DESTDIR=\$PS5_PAYLOAD_SDK"
     fi
-    echo "build-all: building boot payload with $sdk/bin/prospero-clang"
+    [ -f "$sdk/target/lib/crt1.o" ] || die "$sdk/target/lib/crt1.o missing — incomplete sdk-nxg install"
+    echo "build-all: building boot payload with MODERN sdk-nxg $sdk/bin/prospero-clang"
     "$sdk/bin/prospero-clang" -O2 -Wall -o "$out/boot.elf" "$here/payload/boot.c"
-    "$sdk/bin/prospero-strip" "$out/boot.elf"
     ls -lh "$out/boot.elf"
+    # Entry point must be _start at 0x0 (like NexHEN). The old
+    # -Wl,-e,__crt_start hack (entry 0x60) skips _start and dies before
+    # main() — verify the header here so a bad build never ships.
+    boot_entry="$(python3 -c "
+import struct,sys
+d=open(sys.argv[1],'rb').read(64)
+print(hex(struct.unpack_from('<Q',d,24)[0]))
+" "$out/boot.elf")"
+    [ "$boot_entry" = "0x0" ] || die "boot.elf entry is $boot_entry, expected 0x0 (_start) — wrong SDK or -Wl,-e hack crept back in"
+    echo "build-all: boot.elf entry 0x0 OK (modern sdk-nxg _start)"
     # The 14.23 elfldr limit kills transfers after ~130-147 KB; the
     # payload must stay comfortably below it or start-all.sh cannot
     # deliver it. Fail the build instead of shipping a dead payload.

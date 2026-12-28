@@ -149,7 +149,16 @@ static int copy_tree(const char *src_dir, const char *dst_dir) {
     if (stat(dst_dir, &st) != 0)
         mkdir(dst_dir, 0755);
     DIR *d = opendir(src_dir);
-    if (!d) { log_line("opendir %s: %s", src_dir, strerror(errno)); return -1; }
+    if (!d) {
+        /* Keep errno: the caller surfaces it on-screen. Most common cause
+         * on a real console: /app0 does not exist yet because the title
+         * (ShadowMount exFAT) has not been opened — the payload was sent
+         * before the game was launched. */
+        int e = errno;
+        log_line("opendir %s FAILED errno=%d (%s)", src_dir, e, strerror(e));
+        errno = e;
+        return -1;
+    }
     int rc = 0;
     struct dirent *dp;
     while ((dp = readdir(d)) != NULL) {
@@ -273,20 +282,42 @@ int main(void) {
     logf = fopen(LOG_FILE, "a");
     log_line("BrowserPS5 boot payload starting (pid %d)", pid);
     detect_stack();
+
+    /* /app0 only exists while the BrowserPS5 RN title is mounted/open
+     * (ShadowMount exFAT). Instead of failing when the payload is sent
+     * before the title is launched (the natural order from PS5Upload),
+     * wait for it: poll up to ~3 minutes, telling the user on-screen to
+     * open the title. Once /app0/runtime/homebrew appears, continue. */
+    {
+        struct stat st_app, st_rt;
+        int waited = 0;
+        while (stat(APP_ROOT, &st_rt) != 0) {
+            if (waited == 0) {
+                log_line("preflight: %s not mounted yet — waiting for title", APP_ROOT);
+                notify("BrowserPS5: waiting... open BrowserPS5 RN now (boot.elf is waiting for it)");
+            }
+            if (waited >= 180) {
+                int has_app0 = stat("/app0", &st_app) == 0;
+                log_line("preflight TIMEOUT after %ds: /app0=%s %s=missing",
+                         waited, has_app0 ? "present" : "MISSING", APP_ROOT);
+                notify("BrowserPS5: timed out waiting for /app0 - open BrowserPS5 RN, then send boot.elf again");
+                if (logf) fclose(logf);
+                kernel_set_proc_rootdir(pid, rootdir);
+                return EXIT_FAILURE;
+            }
+            sleep(2);
+            waited += 2;
+        }
+        log_line("preflight OK after waiting %ds: %s present", waited, APP_ROOT);
+    }
     notify("BrowserPS5: preparing runtime (first boot copies ~230 MB)...");
 
-    /* 2. Install the bundled runtime to /data/homebrew. */
-    int rc = copy_tree(APP_ROOT, DEST_ROOT);
-    if (rc != 0) {
-        log_line("FAIL runtime copy incomplete — see lines above");
-        notify("BrowserPS5: runtime copy FAILED — check boot-payload.log");
-        if (logf) fclose(logf);
-        kernel_set_proc_rootdir(pid, rootdir);
-        return EXIT_FAILURE;
-    }
-    log_line("runtime ready at %s", DEST_ROOT);
-
-    /* 2b. browser.elf lives in the title folder, not the runtime tree. */
+    /* 2. browser.elf first (14.9 MB, seconds): it lives in the title
+     *    folder, not the runtime tree. Installing it BEFORE the big
+     *    runtime copy means the title's own fallback (patched
+     *    start_browser() sends the file: URI) can succeed even while
+     *    the runtime copy below is still running — no race where the
+     *    title times out waiting for the UIProcess and exits. */
     if (install_browser_elf() != 0) {
         log_line("FAIL browser.elf install incomplete — see lines above");
         notify("BrowserPS5: browser.elf copy FAILED — check boot-payload.log");
@@ -295,7 +326,23 @@ int main(void) {
         return EXIT_FAILURE;
     }
 
-    /* 3. Ask the loader on 9021 (old elfldr or NexHEN's elfldr-nxg) to
+    /* 3. Install the bundled runtime to /data/homebrew. */
+    int rc = copy_tree(APP_ROOT, DEST_ROOT);
+    if (rc != 0) {
+        int e = errno;
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "BrowserPS5: runtime copy FAILED errno=%d %s - see boot-payload.log",
+                 e, strerror(e));
+        log_line("FAIL runtime copy incomplete errno=%d (%s) — see lines above", e, strerror(e));
+        notify(msg);
+        if (logf) fclose(logf);
+        kernel_set_proc_rootdir(pid, rootdir);
+        return EXIT_FAILURE;
+    }
+    log_line("runtime ready at %s", DEST_ROOT);
+
+    /* 4. Ask the loader on 9021 (old elfldr or NexHEN's elfldr-nxg) to
      *    load browser.elf from disk (short file: URI). */
     if (ask_elfldr() != 0) {
         notify("BrowserPS5: loader did not answer on 9021 (check NexHEN is loaded)");
@@ -304,6 +351,7 @@ int main(void) {
         return EXIT_FAILURE;
     }
     notify("BrowserPS5: browser starting — open BrowserPS5 RN");
+    notify("BrowserPS5 APP READY - browser is up, open BrowserPS5 RN now");
     log_line("done; UIProcess will listen on 9050 and open the title");
 
     if (logf) fclose(logf);
