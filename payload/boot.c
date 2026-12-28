@@ -301,15 +301,12 @@ static int install_browser_elf(void) {
     return 0;
 }
 
-/* Probe elfldr's file: reader with our own flushed text log before asking it
- * to load the 14.9 MB browser.elf. The log is deliberately not an ELF, so
- * "Error spawning payload" proves the URI was parsed and the file was read;
- * "Error reading URI payload" points to the loader's path/read stage. */
-static int probe_elfldr_file_read(void) {
-    static const char *probe_path = "/data/homebrew/browserps5-rn/boot-payload.log";
+/* Probe elfldr's file: reader. A non-ELF file should be read successfully
+ * and then rejected by the ELF parser, producing "Error spawning payload". */
+static int probe_elfldr_file_read(const char *probe_path, const char *label) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
-        log_line("file probe: socket failed: %s", strerror(errno));
+        log_line("%s probe: socket failed: %s", label, strerror(errno));
         return -1;
     }
     struct timeval tv; tv.tv_sec = 3; tv.tv_usec = 0;
@@ -323,7 +320,7 @@ static int probe_elfldr_file_read(void) {
     if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         int e = errno;
         close(sock);
-        log_line("file probe: connect failed: %s", strerror(e));
+        log_line("%s probe: connect failed: %s", label, strerror(e));
         return -1;
     }
 
@@ -335,7 +332,7 @@ static int probe_elfldr_file_read(void) {
         if (n <= 0) {
             int e = errno;
             close(sock);
-            log_line("file probe: sent %zd of %d bytes: %s", sent, len, strerror(e));
+            log_line("%s probe: sent %zd of %d bytes: %s", label, sent, len, strerror(e));
             return -1;
         }
         sent += n;
@@ -350,7 +347,7 @@ static int probe_elfldr_file_read(void) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             int e = errno;
             close(sock);
-            log_line("file probe: recv failed: %s", strerror(e));
+            log_line("%s probe: recv failed: %s", label, strerror(e));
             return -1;
         }
         if (n == 0) break;
@@ -360,16 +357,52 @@ static int probe_elfldr_file_read(void) {
     response[used] = '\0';
 
     if (strstr(response, "Error spawning payload")) {
-        log_line("file probe PASS: elfldr opened/read the text log; non-ELF rejection is expected");
+        log_line("%s probe PASS: loader read file; non-ELF rejection is expected", label);
         return 0;
     }
     if (strstr(response, "Error reading URI payload")) {
-        log_line("file probe FAIL: elfldr could not parse/read %s", probe_path);
+        log_line("%s probe FAIL: loader could not read %s (response: %s)", label, probe_path, response);
         return -1;
     }
-    log_line("file probe inconclusive: response bytes=%zu (%s)", used,
+    log_line("%s probe inconclusive: response bytes=%zu (%s)", label, used,
              used ? response : "no text response");
     return -1;
+}
+
+/* Create a sparse non-ELF file exactly as large as browser.elf. If this fails
+ * with "Error reading URI payload", the loader has a large-file/resource
+ * problem independent of BrowserPS5's ELF contents. */
+static int probe_elfldr_large_file_read(void) {
+    static const char *probe_path = "/data/homebrew/browserps5-rn/large-read-probe.bin";
+    struct stat browser_st;
+    if (stat(BROWSER_ELF, &browser_st) != 0 || browser_st.st_size <= 0) {
+        log_line("large-file probe: cannot stat browser.elf (%s)", strerror(errno));
+        return -1;
+    }
+    int fd = open(probe_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        log_line("large-file probe: create failed: %s", strerror(errno));
+        return -1;
+    }
+    if (ftruncate(fd, browser_st.st_size) != 0) {
+        int e = errno;
+        close(fd);
+        unlink(probe_path);
+        log_line("large-file probe: ftruncate to %lld failed: %s",
+                 (long long)browser_st.st_size, strerror(e));
+        return -1;
+    }
+    if (close(fd) != 0) {
+        int e = errno;
+        unlink(probe_path);
+        log_line("large-file probe: close failed: %s", strerror(e));
+        return -1;
+    }
+    log_line("large-file probe: sparse test file is %lld bytes (same as browser.elf)",
+             (long long)browser_st.st_size);
+    int rc = probe_elfldr_file_read(probe_path, "same-size sparse");
+    unlink(probe_path);
+    return rc;
 }
 
 int main(void) {
@@ -469,7 +502,8 @@ int main(void) {
 
     /* Check file: access independently of the large ELF. This only asks
      * elfldr to read our non-executable text log; it cannot run the log. */
-    probe_elfldr_file_read();
+    probe_elfldr_file_read(LOG_FILE, "small-file");
+    probe_elfldr_large_file_read();
 
     /* 4. Ask the loader on 9021 (old elfldr or NexHEN's elfldr-nxg) to
      *    load browser.elf from disk (short file: URI). */
