@@ -109,10 +109,20 @@ print('entry=%#x'%struct.unpack_from('<Q',d,24)[0])  # لازم 0x0
 "
 ```
 
+### اكتشاف 5 — `/app0` ما يظهر لأي حمولة خارجية؛ الحل: استعارة rootdir عملية التطبيق
+
+فحصان أثبتا ذلك على الجهاز (2026-12-28):
+
+- **`diag_app0`**: استطلع `/app0` لمدة 240 ثانية داخل root الـjail الأصلي للحمولة (قبل أي تغيير rootdir) والتطبيق مفتوح طوال الوقت — النتيجة `ENOENT` في كل مرة.
+- **`boot.elf` (النسخة القديمة)**: استطلع `/app0/runtime/homebrew` لمدة 180 ثانية داخل الـroot الحقيقي — النتيجة `MISSING` طوال الوقت.
+- **`diag_app0b`**: مسح عمليات الـkernel (`kernel_get_proc` + `kernel_get_proc_rootdir`)، واستعار مؤقتاً rootdir كل عملية ذات rootdir غير قياسي، وفحص `/app0/browser.elf` من خلاله. النتيجة: `FOUND title pid=185 ... browser.elf=14933600 bytes, /app0 entries=11` (فيه `browser.elf`, `eboot.bin`, `runtime`, `sce_module`, `no-sysime`, ...).
+
+الاستنتاج: `/app0` (ShadowMount للـexFAT) موجود **فقط** كـrootdir لعملية التطبيق نفسه. `boot.elf` الحالي يستعير الـrootdir هذا للنسخ (browser.elf أولاً ثم شجرة runtime إلى `/data/homebrew`) ثم يستعيد rootdir الحمولة الأصلي قبل طلب `file:` من elfldr. أماناً: القراءة فقط من هياكل proc (نمط SDK `list_files`)، وتغيير rootdir يخص عمليتنا فقط ويُستعاد دائماً.
+
 ## طريقة التشغيل على الجهاز (14.23 + NexHEN + kstuff-p2k شغالين)
 
 1. تأكد إن NexHEN محمّل (إشعار NexHEN / الـinstaller على 9090 جاهز).
-2. أرسل `boot.elf` (النسخة الحديثة) من PS5Upload إلى 9021 — أو من الطرفية. ما يحتاج تفتح التطبيق قبله: الحمولة تنتظر `/app0` حتى 3 دقائق.
+2. أرسل `boot.elf` (النسخة الحديثة) من PS5Upload إلى 9021 — أو من الطرفية. الحمولة تنتظر فتح التطبيق حتى 3 دقائق (تمسح العمليات دورياً وتستعير rootdir التطبيق للنسخ — اكتشاف 5).
 3. افتح لعبة BrowserPS5 RN من الشاشة الرئيسية. الإشعارات المتوقعة بالترتيب:
    - `BrowserPS5 boot payload started`
    - `BrowserPS5: waiting... open BrowserPS5 RN now (boot.elf is waiting for it)` (إذا أرسلت قبل الفتح)

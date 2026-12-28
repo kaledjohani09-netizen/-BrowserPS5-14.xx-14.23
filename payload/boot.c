@@ -103,6 +103,41 @@ static void notify(const char *msg) {
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
+/* --- Title rootdir borrow (proven on console 2026-12-28, diag_app0b) ---
+ * /app0 (the ShadowMount exFAT) is NEVER visible to an external payload:
+ * not in the payload jail root (diag_app0: 240s poll, title open, ENOENT
+ * throughout) and not in the real root (boot.elf's old 180s poll:
+ * MISSING throughout). /app0 exists ONLY as the rootdir of the title
+ * process itself. So: scan procs, find the one whose rootdir is
+ * non-standard AND exposes /app0/browser.elf, borrow that rootdir for
+ * the copy, then restore ours. Read-only proc walks (SDK list_files
+ * style); only OUR rootdir is ever changed, and it is restored. */
+#define MAX_PID_SCAN 4096
+
+static int borrow_title_rootdir(pid_t self_pid, unsigned long self_root,
+                                unsigned long *title_root_out, int *title_pid_out) {
+    unsigned long real_root = kernel_get_root_vnode();
+    unsigned long pid1_root = kernel_get_proc_rootdir(1);
+    for (int pid = 2; pid <= MAX_PID_SCAN; pid++) {
+        if (pid == self_pid) continue;
+        if (!kernel_get_proc(pid)) continue; /* dead/nonexistent */
+        unsigned long rd = kernel_get_proc_rootdir(pid);
+        if (!rd) continue;
+        if (rd == self_root || rd == real_root || rd == pid1_root) continue;
+        if (kernel_set_proc_rootdir(self_pid, rd) != 0) continue;
+        struct stat st;
+        int ok = (stat("/app0/browser.elf", &st) == 0 && st.st_size > 0 &&
+                  stat(APP_ROOT, &st) == 0);
+        kernel_set_proc_rootdir(self_pid, self_root);
+        if (ok) {
+            *title_root_out = rd;
+            *title_pid_out = pid;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static int copy_file(const char *src, const char *dst, off_t src_size) {
     struct stat st;
     if (stat(dst, &st) == 0 && st.st_size == src_size)
@@ -283,34 +318,45 @@ int main(void) {
     log_line("BrowserPS5 boot payload starting (pid %d)", pid);
     detect_stack();
 
-    /* /app0 only exists while the BrowserPS5 RN title is mounted/open
-     * (ShadowMount exFAT). Instead of failing when the payload is sent
-     * before the title is launched (the natural order from PS5Upload),
-     * wait for it: poll up to ~3 minutes, telling the user on-screen to
-     * open the title. Once /app0/runtime/homebrew appears, continue. */
+    /* /app0 (ShadowMount exFAT) is invisible to this payload in BOTH
+     * roots — it exists only as the title process's own rootdir
+     * (proven by diag_app0/diag_app0b, 2026-12-28). So instead of
+     * polling a path we can never see, scan for the title proc and
+     * borrow its rootdir for the copy, then restore ours. The title
+     * must be OPEN (it mounts /app0 at launch); poll up to 180s
+     * rescanning, telling the user on-screen to open it. */
+    unsigned long title_root = 0;
+    int title_pid = 0;
     {
-        struct stat st_app, st_rt;
         int waited = 0;
-        while (stat(APP_ROOT, &st_rt) != 0) {
+        while (borrow_title_rootdir(pid, (unsigned long)rootdir,
+                                    &title_root, &title_pid) != 0) {
             if (waited == 0) {
-                log_line("preflight: %s not mounted yet — waiting for title", APP_ROOT);
+                log_line("preflight: title proc not found yet — waiting for BrowserPS5 RN to open");
                 notify("BrowserPS5: waiting... open BrowserPS5 RN now (boot.elf is waiting for it)");
             }
             if (waited >= 180) {
-                int has_app0 = stat("/app0", &st_app) == 0;
-                log_line("preflight TIMEOUT after %ds: /app0=%s %s=missing",
-                         waited, has_app0 ? "present" : "MISSING", APP_ROOT);
-                notify("BrowserPS5: timed out waiting for /app0 - open BrowserPS5 RN, then send boot.elf again");
+                log_line("preflight TIMEOUT after %ds: no proc rootdir exposes /app0", waited);
+                notify("BrowserPS5: timed out waiting for the title - open BrowserPS5 RN, then send boot.elf again");
                 if (logf) fclose(logf);
                 kernel_set_proc_rootdir(pid, rootdir);
                 return EXIT_FAILURE;
             }
-            sleep(2);
-            waited += 2;
+            sleep(3);
+            waited += 3;
         }
-        log_line("preflight OK after waiting %ds: %s present", waited, APP_ROOT);
+        log_line("preflight OK after waiting %ds: title pid=%d rootdir=0x%lx",
+                 waited, title_pid, title_root);
     }
     notify("BrowserPS5: preparing runtime (first boot copies ~230 MB)...");
+
+    /* Borrow the title's rootdir: /app0/* now resolves through its
+     * mount. /data/... destinations still resolve through the same
+     * root (the title root is the real filesystem root with /app0
+     * overmounted), so copy_file reads /app0/... and writes
+     * /data/homebrew/... in one namespace. Restored right after. */
+    kernel_set_proc_rootdir(pid, title_root);
+    log_line("borrowed title rootdir (pid %d) for copy", title_pid);
 
     /* 2. browser.elf first (14.9 MB, seconds): it lives in the title
      *    folder, not the runtime tree. Installing it BEFORE the big
@@ -318,36 +364,43 @@ int main(void) {
      *    start_browser() sends the file: URI) can succeed even while
      *    the runtime copy below is still running — no race where the
      *    title times out waiting for the UIProcess and exits. */
+    int copy_rc = 0;
     if (install_browser_elf() != 0) {
         log_line("FAIL browser.elf install incomplete — see lines above");
         notify("BrowserPS5: browser.elf copy FAILED — check boot-payload.log");
-        if (logf) fclose(logf);
-        kernel_set_proc_rootdir(pid, rootdir);
-        return EXIT_FAILURE;
+        copy_rc = -1;
     }
 
     /* 3. Install the bundled runtime to /data/homebrew. */
-    int rc = copy_tree(APP_ROOT, DEST_ROOT);
-    if (rc != 0) {
-        int e = errno;
-        char msg[256];
-        snprintf(msg, sizeof(msg),
-                 "BrowserPS5: runtime copy FAILED errno=%d %s - see boot-payload.log",
-                 e, strerror(e));
-        log_line("FAIL runtime copy incomplete errno=%d (%s) — see lines above", e, strerror(e));
-        notify(msg);
+    if (copy_rc == 0) {
+        int rc = copy_tree(APP_ROOT, DEST_ROOT);
+        if (rc != 0) {
+            int e = errno;
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "BrowserPS5: runtime copy FAILED errno=%d %s - see boot-payload.log",
+                     e, strerror(e));
+            log_line("FAIL runtime copy incomplete errno=%d (%s) — see lines above", e, strerror(e));
+            notify(msg);
+            copy_rc = -1;
+        } else {
+            log_line("runtime ready at %s", DEST_ROOT);
+        }
+    }
+
+    /* Restore OUR rootdir before anything else (loader ask, exit). */
+    kernel_set_proc_rootdir(pid, rootdir);
+    log_line("restored own rootdir after copy");
+    if (copy_rc != 0) {
         if (logf) fclose(logf);
-        kernel_set_proc_rootdir(pid, rootdir);
         return EXIT_FAILURE;
     }
-    log_line("runtime ready at %s", DEST_ROOT);
 
     /* 4. Ask the loader on 9021 (old elfldr or NexHEN's elfldr-nxg) to
      *    load browser.elf from disk (short file: URI). */
     if (ask_elfldr() != 0) {
         notify("BrowserPS5: loader did not answer on 9021 (check NexHEN is loaded)");
         if (logf) fclose(logf);
-        kernel_set_proc_rootdir(pid, rootdir);
         return EXIT_FAILURE;
     }
     notify("BrowserPS5: browser starting — open BrowserPS5 RN");
@@ -355,6 +408,5 @@ int main(void) {
     log_line("done; UIProcess will listen on 9050 and open the title");
 
     if (logf) fclose(logf);
-    kernel_set_proc_rootdir(pid, rootdir);
     return EXIT_SUCCESS;
 }
