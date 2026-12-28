@@ -148,10 +148,12 @@ static int borrow_title_rootdir(pid_t self_pid, unsigned long self_root,
     return -1;
 }
 
-static int copy_file(const char *src, const char *dst, off_t src_size) {
+static int copy_file(const char *src, const char *dst, off_t src_size, int force) {
     struct stat st;
-    if (stat(dst, &st) == 0 && st.st_size == src_size)
+    if (!force && stat(dst, &st) == 0 && st.st_size == src_size)
         return 0; /* already installed (same size) */
+    if (force)
+        log_line("force-copy: refreshing %s (%lld bytes)", src, (long long)src_size);
     use_title_root();
     int in = open(src, O_RDONLY);
     int open_err = errno;
@@ -230,7 +232,7 @@ static int copy_tree(const char *src_dir, const char *dst_dir) {
         if (S_ISDIR(sb.st_mode)) {
             if (copy_tree(s, t) != 0) rc = -1;
         } else if (S_ISREG(sb.st_mode)) {
-            if (copy_file(s, t, sb.st_size) != 0) rc = -1;
+            if (copy_file(s, t, sb.st_size, 0) != 0) rc = -1;
         }
     }
     closedir(d);
@@ -284,9 +286,26 @@ static int ask_elfldr_once(void) {
     char req[512];
     int len = snprintf(req, sizeof(req), "file:%s\n", BROWSER_ELF);
     ssize_t sent = send(sock, req, (size_t)len, 0);
-    close(sock);
-    if (sent != len) { log_line("elfldr request: %zd of %d bytes", sent, len); return -1; }
+    if (sent != len) {
+        log_line("elfldr request: %zd of %d bytes", sent, len);
+        close(sock);
+        return -1;
+    }
+    shutdown(sock, SHUT_WR);
     log_line("asked loader (elfldr/elfldr-nxg) for file:%s", BROWSER_ELF);
+    char response[256];
+    ssize_t received = recv(sock, response, sizeof(response) - 1, 0);
+    if (received > 0) {
+        response[received] = '\0';
+        log_line("loader response (%zd bytes): %s", received, response);
+    } else if (received == 0) {
+        log_line("loader closed request with no text response");
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        log_line("loader gave no response within 3s (request may have launched)");
+    } else {
+        log_line("loader response read failed: %s", strerror(errno));
+    }
+    close(sock);
     return 0;
 }
 
@@ -306,8 +325,8 @@ static int ask_elfldr(void) {
 }
 
 /* browser.elf ships in the TITLE folder (/app0/browser.elf), not inside
- * the runtime tree — copy it next to the installed runtime so the
- * file: URI below points at a real file. Skip-if-same-size like the rest. */
+ * the runtime tree. Always refresh it: a same-sized stale/corrupt copy in
+ * /data must not survive merely because its length matches the source. */
 static int install_browser_elf(void) {
     struct stat st;
     use_title_root();
@@ -319,13 +338,13 @@ static int install_browser_elf(void) {
         log_line("stat /app0/browser.elf: %s", strerror(errno));
         return -1;
     }
-    if (copy_file("/app0/browser.elf", BROWSER_ELF, st.st_size) != 0)
+    if (copy_file("/app0/browser.elf", BROWSER_ELF, st.st_size, 1) != 0)
         return -1;
     if (stat(BROWSER_ELF, &st) != 0 || st.st_size == 0) {
         log_line("FAIL %s missing/empty after copy (%s)", BROWSER_ELF, strerror(errno));
         return -1;
     }
-    log_line("browser.elf ready at %s (%lld bytes)", BROWSER_ELF, (long long)st.st_size);
+    log_line("browser.elf refreshed at %s (%lld bytes)", BROWSER_ELF, (long long)st.st_size);
     return 0;
 }
 
