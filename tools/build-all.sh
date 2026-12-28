@@ -123,6 +123,11 @@ python3 "$here/tools/patch_start_browser.py" "$app_dir/eboot.bin"
 rm -f "$app_dir/eboot.bin.bak"
 echo "build-all: start_browser() now sends file:/data/homebrew/browserps5-rn/browser.elf"
 
+# RC17's embedded SDK check knows 14.10 but not 14.23. Update the six
+# matching sites in the title and runtime before packaging the image.
+echo "build-all: patching firmware checks for 14.23 (tools/patch_fw.py)"
+python3 "$here/tools/patch_fw.py" "$app_dir"
+
 echo "build-all: app folder (title + runtime) -> $out/BrowserPS5.exfat"
 python3 "$here/tools/exfat_image.py" "$app_dir" "$out/BrowserPS5.exfat" BROWSERPS5 65536
 if command -v fsck.exfat >/dev/null; then

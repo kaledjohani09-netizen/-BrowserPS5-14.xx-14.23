@@ -80,7 +80,7 @@ extern int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int
 #define BROWSER_ELF "/data/homebrew/browserps5-rn/browser.elf"
 #define LOG_FILE    "/data/homebrew/browserps5-rn/boot-payload.log"
 #define RUNTIME_MARKER "/data/homebrew/browserps5-rn/.runtime-revision"
-#define RUNTIME_REVISION "BrowserPS5-rc17-14.23-runtime-sync1"
+#define RUNTIME_REVISION "BrowserPS5-rc17-14.23-fwcheck-sync2"
 #define ELFLDR_PORT 9021
 #define NEXHEN_DIR   "/data/nexHEN"
 #define NEXHEN_KSTUFF "/data/nexHEN/assets/services/kstuff.elf"
