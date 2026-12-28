@@ -79,6 +79,8 @@ extern int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int
 #define DEST_ROOT   "/data/homebrew"
 #define BROWSER_ELF "/data/homebrew/browserps5-rn/browser.elf"
 #define LOG_FILE    "/data/homebrew/browserps5-rn/boot-payload.log"
+#define RUNTIME_MARKER "/data/homebrew/browserps5-rn/.runtime-revision"
+#define RUNTIME_REVISION "BrowserPS5-rc17-14.23-runtime-sync1"
 #define ELFLDR_PORT 9021
 #define NEXHEN_DIR   "/data/nexHEN"
 #define NEXHEN_KSTUFF "/data/nexHEN/assets/services/kstuff.elf"
@@ -195,7 +197,7 @@ static int copy_file(const char *src, const char *dst, off_t src_size, int force
     return 0;
 }
 
-static int copy_tree(const char *src_dir, const char *dst_dir) {
+static int copy_tree(const char *src_dir, const char *dst_dir, int force) {
     struct stat st;
     if (stat(dst_dir, &st) != 0)
         mkdir(dst_dir, 0755);
@@ -230,13 +232,36 @@ static int copy_tree(const char *src_dir, const char *dst_dir) {
         errno = stat_err;
         if (have != 0) continue;
         if (S_ISDIR(sb.st_mode)) {
-            if (copy_tree(s, t) != 0) rc = -1;
+            if (copy_tree(s, t, force) != 0) rc = -1;
         } else if (S_ISREG(sb.st_mode)) {
-            if (copy_file(s, t, sb.st_size, 0) != 0) rc = -1;
+            if (copy_file(s, t, sb.st_size, force) != 0) rc = -1;
         }
     }
     closedir(d);
     return rc;
+}
+
+/* Size-only checks can leave stale runtime files in place. Force one full
+ * refresh if the marker is missing/outdated, then skip same-size files later. */
+static int runtime_needs_refresh(void) {
+    char version[128] = { 0 };
+    FILE *f = fopen(RUNTIME_MARKER, "r");
+    if (!f) return 1;
+    if (!fgets(version, sizeof(version), f)) {
+        fclose(f);
+        return 1;
+    }
+    fclose(f);
+    version[strcspn(version, "\r\n")] = '\0';
+    return strcmp(version, RUNTIME_REVISION) != 0;
+}
+
+static int write_runtime_marker(void) {
+    FILE *f = fopen(RUNTIME_MARKER, "w");
+    if (!f) return -1;
+    int ok = fprintf(f, "%s\n", RUNTIME_REVISION) >= 0;
+    if (fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
 }
 
 /* Report which HEN/kstuff stack is resident, without touching it.
@@ -522,7 +547,12 @@ int main(void) {
 
     /* 3. Install the bundled runtime to /data/homebrew. */
     if (copy_rc == 0) {
-        int rc = copy_tree(APP_ROOT, DEST_ROOT);
+        int force_runtime = runtime_needs_refresh();
+        if (force_runtime)
+            log_line("runtime revision missing/outdated; forcing one full runtime refresh");
+        else
+            log_line("runtime revision current; skipping same-size runtime files");
+        int rc = copy_tree(APP_ROOT, DEST_ROOT, force_runtime);
         if (rc != 0) {
             int e = errno;
             char msg[256];
@@ -534,6 +564,13 @@ int main(void) {
             copy_rc = -1;
         } else {
             log_line("runtime ready at %s", DEST_ROOT);
+            if (force_runtime) {
+                if (write_runtime_marker() == 0)
+                    log_line("runtime marker saved: %s", RUNTIME_REVISION);
+                else
+                    log_line("runtime marker not saved (%s); next boot will refresh again",
+                             strerror(errno));
+            }
         }
     }
 
