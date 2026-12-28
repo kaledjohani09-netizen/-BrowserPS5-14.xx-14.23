@@ -86,6 +86,16 @@ extern int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int
 
 static FILE *logf;
 
+/* Keep writes and loader-visible paths in the real root; use the title root
+ * only while looking up sources mounted under /app0. */
+static unsigned long g_title_root;
+static void use_title_root(void) {
+    kernel_set_proc_rootdir(getpid(), g_title_root);
+}
+static void use_real_root(void) {
+    kernel_set_proc_rootdir(getpid(), kernel_get_root_vnode());
+}
+
 static void log_line(const char *fmt, ...) {
     char buf[1024];
     va_list ap;
@@ -142,7 +152,11 @@ static int copy_file(const char *src, const char *dst, off_t src_size) {
     struct stat st;
     if (stat(dst, &st) == 0 && st.st_size == src_size)
         return 0; /* already installed (same size) */
+    use_title_root();
     int in = open(src, O_RDONLY);
+    int open_err = errno;
+    use_real_root();
+    errno = open_err;
     if (in < 0) { log_line("open %s: %s", src, strerror(errno)); return -1; }
     /* write to .part then rename, so an interrupted copy never looks done */
     char tmp[PATH_MAX];
@@ -183,7 +197,11 @@ static int copy_tree(const char *src_dir, const char *dst_dir) {
     struct stat st;
     if (stat(dst_dir, &st) != 0)
         mkdir(dst_dir, 0755);
+    use_title_root();
     DIR *d = opendir(src_dir);
+    int open_err = errno;
+    use_real_root();
+    errno = open_err;
     if (!d) {
         /* Keep errno: the caller surfaces it on-screen. Most common cause
          * on a real console: /app0 does not exist yet because the title
@@ -203,7 +221,12 @@ static int copy_tree(const char *src_dir, const char *dst_dir) {
         snprintf(s, sizeof(s), "%s/%s", src_dir, dp->d_name);
         snprintf(t, sizeof(t), "%s/%s", dst_dir, dp->d_name);
         struct stat sb;
-        if (stat(s, &sb) != 0) continue;
+        use_title_root();
+        int have = stat(s, &sb);
+        int stat_err = errno;
+        use_real_root();
+        errno = stat_err;
+        if (have != 0) continue;
         if (S_ISDIR(sb.st_mode)) {
             if (copy_tree(s, t) != 0) rc = -1;
         } else if (S_ISREG(sb.st_mode)) {
@@ -287,7 +310,12 @@ static int ask_elfldr(void) {
  * file: URI below points at a real file. Skip-if-same-size like the rest. */
 static int install_browser_elf(void) {
     struct stat st;
-    if (stat("/app0/browser.elf", &st) != 0) {
+    use_title_root();
+    int have = stat("/app0/browser.elf", &st);
+    int stat_err = errno;
+    use_real_root();
+    errno = stat_err;
+    if (have != 0) {
         log_line("stat /app0/browser.elf: %s", strerror(errno));
         return -1;
     }
@@ -454,13 +482,11 @@ int main(void) {
     }
     notify("BrowserPS5: preparing runtime (first boot copies ~230 MB)...");
 
-    /* Borrow the title's rootdir: /app0/* now resolves through its
-     * mount. /data/... destinations still resolve through the same
-     * root (the title root is the real filesystem root with /app0
-     * overmounted), so copy_file reads /app0/... and writes
-     * /data/homebrew/... in one namespace. Restored right after. */
-    kernel_set_proc_rootdir(pid, title_root);
-    log_line("borrowed title rootdir (pid %d) for copy", title_pid);
+    /* Read /app0 sources through the title root, but keep the active root
+     * real so all /data destinations match the namespace used by elfldr. */
+    g_title_root = title_root;
+    use_real_root();
+    log_line("copy: read from title root (pid %d), write to real /data", title_pid);
 
     /* 2. browser.elf first (14.9 MB, seconds): it lives in the title
      *    folder, not the runtime tree. Installing it BEFORE the big
