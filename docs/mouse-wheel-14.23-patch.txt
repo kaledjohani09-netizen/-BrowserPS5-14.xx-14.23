@@ -1,0 +1,96 @@
+BrowserPS5 14.23 — USB mouse wheel patch
+============================================
+
+الحالة
+------
+هذا توثيق لتحليل /home/ubuntu/upload/eboot.bin فقط. لم يتم تعديل eboot.bin
+المرفق ولم يتم رفع commit أو دمج main.
+
+SHA-256 للمدخل المرفق:
+  a45a733423c2bd2681079f55febb8cf71eb37cbb247721888b28b320772f58f6
+
+المشكلة المثبتة
+---------------
+المسار داخل eboot يبني INPUT_SCROLL من mouse_data_t:
+  +0x18 = wheel/tilt
+ثم يضربه في ثابت خاص بالعجلة، ويبني الحدث بقيمة pressed=1.
+في main.cpp قيمة pressed=1 تُفسر كـ D-pad، ولذلك تظهر العجلة كأنها أسهم.
+
+الأدلة الثنائية
+---------------
+المعادلة المستخدمة من patch_start_browser.py:
+  file_offset = embedded_ELF_vaddr + 0x41a0
+
+1) تعليمة pressed للعجلة:
+   ELF vaddr: 0x3f6ed
+   file offset: 0x4388d
+   قبل:
+     c7 45 a4 01 00 00 00
+   disassembly:
+     mov dword ptr [rbp - 0x5c], 0x1
+   بعد:
+     c7 45 a4 00 00 00 00
+   المعنى:
+     pressed = 0، مع إبقاء أسهم اليد/DPAD دون تعديل.
+
+2) ثابت ضرب العجلة:
+   تعليمة vmulps عند ELF vaddr 0x3f6dc:
+     c5 f8 59 05 bc 88 18 07
+   هدف RIP المحسوب: B0 0x71c7fa0
+   موقع ثابت البيانات الذي أثبته الفحص في eboot الخارجي:
+     file offset: 0x71edd90
+   تنبيه: هذا الموضع هو file offset مباشر في eboot، وليس ELF vaddr؛ لا
+   تضف إليه 0x41a0 مرة ثانية.
+   قبل، أربع قيم float little-endian:
+     00 00 f0 42 00 00 f0 c2 00 00 00 00 00 00 00 00
+     [120.0, -120.0, 0.0, 0.0]
+   بعد:
+     00 00 a0 42 00 00 a0 c2 00 00 00 00 00 00 00 00
+     [80.0, -80.0, 0.0, 0.0]
+
+التحقق من uniqueness
+---------------------
+تم البحث عن مراجع vmulps التي تشير إلى نفس ثابت العجلة في مقطع التنفيذ،
+ووجد مرجع واحد فقط عند ELF vaddr 0x3f6dc. لذلك لا يتم تغيير ثابت مشترك
+مع مسار آخر.
+
+النتيجة المقصودة
+----------------
+- wheel event: pressed=0.
+- مقدار wheel: 80، وهو أقل من DPAD_AT_LEAST=100 في main.cpp.
+- النتيجة: تمرير الصفحة فقط، لا تحريك التحديد الأزرق كـ D-pad.
+- لا تغيير في mouse motion أو mouse buttons أو keyboard أو network أو boot أو
+  no-sysime.
+
+ابحث / استبدل
+-------------
+لا تستخدم استبدالاً نصياً عاماً. استخدم الأداة:
+  tools/patch_mouse_wheel.py INPUT_EBOOT OUTPUT_EBOOT
+
+الأداة تتحقق من:
+- SHA-256 المسموح للـ eboot المرفق.
+- bytes الأصلية الكاملة في موقعي pressed والثابت.
+- عدم تطابق input/output.
+- bytes بعد الكتابة.
+
+إذا كان eboot من build مختلفاً، ترفض الأداة افتراضياً. لا تستخدم
+--allow-any-sha إلا بعد مقارنة bytes ودليل مستقل لنفس build؛ حتى مع الخيار
+تبقى مطابقة bytes الأصلية إلزامية.
+
+الاختبار المقترح قبل إرسال أي ملف للجهاز
+-----------------------------------------
+  cp /path/to/eboot.bin /tmp/eboot-wheel-test.bin
+  python3 tools/patch_mouse_wheel.py \
+    /tmp/eboot-wheel-test.bin /tmp/eboot-wheel-patched.bin
+
+لا تستبدل eboot العامل على الجهاز قبل الاختبار العملي. هذا الملف توثيقي
+والأداة patcher فقط؛ لا يحتوي artifact معدل.
+
+ما لم يثبت بعد
+--------------
+1) كيبورد USB: سجل الجهاز يثبت init/open/connected، لكنه لا يثبت أن usage
+   يصل إلى hw_key_input ثم hw_send. لم يتم تطبيق patch كيبورد بالتخمين.
+2) 120fps و1080p: سجل العنوان يثبت أن مسار الفيديو يدعم حتى
+   7680x4320@120، لكنه لا يثبت أن BrowserPS5 الحالي مقيد بثابت آمن يمكن تغييره.
+   لم يتم تعديل دقة أو frame pacing.
+3) لم يتم تعديل أو رفع eboot، ولم يتم دمج nanoDNS أو أي ملفات من ريبو آخر.
