@@ -6,11 +6,11 @@ ps5-react is **not suitable** for running BrowserPS5. It is a UI framework that 
 
 What *is* useful from Overdrive is only the packaging and installation method: the application folder is placed inside an exFAT image (64 KB clusters) whose root is the contents of that folder. ShadowMount+ picks it up and shows the title on the home screen. The image is built via GitHub Actions.
 
-Using this method you can produce `BrowserPS5.exfat`, but the image alone is not enough. BrowserPS5 requires runtime files in `/user/homebrew` (approximately 400 MB) that the exFAT does not carry, and every launch requires sending `browser.elf` (14.9 MB) to elfldr on port 9021. On 14.23 this transfer is the most likely point of failure and the reason the application stops after the loading screen.
+The build packages the WebKit runtime inside `BrowserPS5.exfat` and patches runtime paths to `/data/homebrew`; a small boot payload copies the runtime there and asks elfldr to load `browser.elf` from disk. This avoids sending the 14.9 MB browser binary over port 9021, where large transfers fail on 14.23.
 
-The practical fix is to leave WebKit completely unchanged and modify only the boot line so that it asks elfldr to load `browser.elf` from disk with a short `file:` message instead of sending the entire file. The title folder is then packaged as an exFAT image exactly like Overdrive.
+The build also applies the verified USB-mouse wheel patch to the RC17 `eboot.bin` after the `start_browser()` patch. It changes only the wheel event's pressed field and scale; the patcher checks the expected SHA-256 and bytes and fails closed on any other binary. USB keyboard input has not been proven or patched; the `no-sysime` marker only skips the crashing system keyboard library.
 
-This repository contains the complete practical implementation: build, packaging and launch scripts, a clean source patch that fixes the boot path in `title.cpp`, and the rest of this file is the technical report itself.
+This repository contains the build, packaging and launch scripts, plus a clean source patch for the file-URI boot path.
 
 ---
 
@@ -22,9 +22,9 @@ This repository contains the complete practical implementation: build, packaging
 - kstuff + ShadowMountPlus.
 - Local network: PC and console on the same network.
 
-### Step 1: Install `/user/homebrew` Once
+### Step 1: Build or Download the Self-Contained Image
 
-The browser needs shared runtime files (libraries, fonts, SSL certificates, adblock, pdfjs) in `/user/homebrew`. These are not included in the exFAT image because ShadowMount+ only mounts the title folder.
+The build includes shared runtime files (libraries, fonts, SSL certificates, adblock, pdfjs) inside the exFAT image. No manual `/user/homebrew` installation is required.
 
 Build the package or download it from the workflow artifacts:
 

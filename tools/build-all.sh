@@ -34,6 +34,10 @@
 #      tries the raw 14.9 MB send, dies mid-transfer on 14.23, and the app
 #      closes after a few seconds — the boot payload alone cannot save it
 #      unless it runs first and the title finds UIProcess already listening.
+#   5. The USB-mouse wheel event is patched in the resulting RC17 eboot
+#      (tools/patch_mouse_wheel.py): pressed=0 and scale 120 -> 80. The
+#      patcher checks the exact post-start_browser SHA and instruction bytes,
+#      and refuses any binary that does not match the verified build.
 #
 # The release ELF is never sent to the console (116 MB does not fit
 # through elfldr on 14.23). Its embedded xz tar is extracted locally by
@@ -122,6 +126,16 @@ echo "build-all: patching start_browser() to use file: URI (tools/patch_start_br
 python3 "$here/tools/patch_start_browser.py" "$app_dir/eboot.bin"
 rm -f "$app_dir/eboot.bin.bak"
 echo "build-all: start_browser() now sends file:/data/homebrew/browserps5-rn/browser.elf"
+
+# The wheel patcher allowlists the SHA256 emitted by patch_start_browser.py
+# for this exact RC17 build and also checks both original byte sequences.
+# Keep this after start_browser() and before packaging; write to a temp file
+# so a failed check never leaves a partially patched eboot in the app tree.
+echo "build-all: applying verified USB-mouse wheel patch"
+python3 "$here/tools/patch_mouse_wheel.py" \
+    "$app_dir/eboot.bin" "$tmp/eboot-wheel-patched.bin"
+mv "$tmp/eboot-wheel-patched.bin" "$app_dir/eboot.bin"
+echo "build-all: USB-mouse wheel patch included"
 
 # RC17's embedded SDK check knows 14.10 but not 14.23. Update the six
 # matching sites in the title and runtime before packaging the image.
