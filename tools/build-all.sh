@@ -139,7 +139,8 @@ echo "build-all: USB-mouse wheel patch included"
 
 # RC17's embedded SDK check knows 14.10 but not 14.23. Update the six
 # matching sites in the title and runtime before packaging the image.
-echo "build-all: patching firmware checks for 14.23 (tools/patch_fw.py)"
+# Accept the original 14.00 path and firmware 14.10 or later in all six sites.
+echo "build-all: enabling firmware checks for 14.00 and 14.10+ (tools/patch_fw.py)"
 python3 "$here/tools/patch_fw.py" "$app_dir"
 
 echo "build-all: app folder (title + runtime) -> $out/BrowserPS5.exfat"

@@ -1,4 +1,4 @@
-name: Build BrowserPS5.exfat (14.23)
+name: Build BrowserPS5.exfat (14.10 + 14.23)
 
 # Overdrive-style packaging (MyLuxy/overdrive .github/workflows/build.yml):
 # ONE self-contained image built from the official rc17 release payload
@@ -90,7 +90,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BrowserPS5-14.23
+          name: BrowserPS5-14.10-14.23
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
           retention-days: 90
